@@ -1,37 +1,74 @@
 /**
  * VmStickyNote - Sticky Note ViewModel
- * Represents a single sticky note with text and position
+ * Wraps a persisted MdlStickyNote and adds the state that only matters on
+ * screen. `left`/`top` is where the note is currently displayed; temporary
+ * layouts (search results, narrow viewports) change only those and never the
+ * stored position in the model.
  */
 class VmStickyNote {
   /**
-   * @param {string} id - Unique identifier
-   * @param {string} text - Note content
-   * @param {number} x - X position
-   * @param {number} y - Y position
-   * @param {string|Date} createdAt - Creation date
-   * @param {boolean} deleted - Soft-delete flag
+   * @param {MdlStickyNote} model - Persisted note data
    */
-  constructor(id, text, x, y, createdAt = new Date(), deleted = false) {
+  constructor(model) {
     // Direct properties for Alpine reactivity
-    this.id = id;
-    this.text = text;
-    // Ensure x and y are valid numbers (default to 0 if undefined/null)
-    this.x = typeof x === "number" ? x : 0;
-    this.y = typeof y === "number" ? y : 0;
-    // ensure we work with Date objects internally if passed as string/date
-    this.createdAt = new Date(createdAt);
-    // Soft-delete flag - notes with deleted=true are hidden but kept in array
-    this.deleted = deleted;
+    this.id = model.id;
+    this.model = model;
+    this.left = model.x;
+    this.top = model.y;
+  }
+
+  /**
+   * Alpine init
+   */
+  init() {}
+
+  get text() {
+    return this.model.text;
+  }
+
+  get isEmpty() {
+    return this.model.text.trim().length === 0;
   }
 
   get formattedDate() {
     return (
-      this.createdAt.toLocaleDateString() +
+      this.model.createdAt.toLocaleDateString() +
       " " +
-      this.createdAt.toLocaleTimeString([], {
+      this.model.createdAt.toLocaleTimeString([], {
         hour: "2-digit",
         minute: "2-digit",
       })
     );
+  }
+
+  /**
+   * Check if the note contains a search query (case-insensitive)
+   * @param {string} query
+   * @returns {boolean}
+   */
+  matches(query) {
+    return this.model.text.toLowerCase().includes(query.trim().toLowerCase());
+  }
+
+  /**
+   * Show the note at a position without changing its stored position
+   * @param {number} left
+   * @param {number} top
+   */
+  displayAt(left, top) {
+    this.left = left;
+    this.top = top;
+  }
+
+  /**
+   * Put the note at a position chosen by the user (will be persisted)
+   * @param {number} x
+   * @param {number} y
+   */
+  placeAt(x, y) {
+    this.model.x = x;
+    this.model.y = y;
+    this.model.placed = true;
+    this.displayAt(x, y);
   }
 }

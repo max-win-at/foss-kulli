@@ -14,11 +14,18 @@ class VmDom {
    * @param {string} selectors.popup - Selector for popup elements
    * @param {string} selectors.emptyStateContainer - Selector for empty state container
    * @param {string} selectors.selectedNoteMenu - Selector for selected note menu
+   * @param {string} selectors.whiteBoard - Selector for the scrollable white board
+   * @param {string} selectors.searchInput - Selector for the search input
    * @param {string} selectors.editingClass - Class name for editing state
    */
   constructor(windowRef, documentRef, selectors) {
-    this._window = windowRef;
-    this._document = documentRef;
+    // Not enumerable: Alpine walks through all enumerable data of a component,
+    // and would follow these into everything that any script or browser
+    // extension has attached to the window
+    Object.defineProperties(this, {
+      _window: { value: windowRef, writable: true, configurable: true },
+      _document: { value: documentRef, writable: true, configurable: true },
+    });
     this._selectors = selectors;
     // Direct properties for Alpine reactivity
     this.viewportWidth = this._window.innerWidth;
@@ -53,27 +60,96 @@ class VmDom {
   }
 
   /**
-   * Focus the note editor and set its content, moving cursor to end
-   * @param {string} text - Text content to set
+   * Focus the note editor, move the cursor to the end and make sure the note
+   * and its menu are on screen
    * @returns {boolean} - True if editor was found and focused
    */
-  focusEditorWithContent(text) {
-    const editEl = this.getNoteEditor();
-    if (!editEl) return false;
+  focusEditor() {
+    const editor = this.getNoteEditor();
+    if (!editor) return false;
 
-    editEl.textContent = text;
-    editEl.focus();
-    this.moveCursorToEnd(editEl);
+    editor.focus();
+    editor.setSelectionRange(editor.value.length, editor.value.length);
+    this.revealEditingNote();
     return true;
   }
 
   /**
-   * Get the current text content from the note editor
-   * @returns {string|null} - Text content or null if editor not found
+   * Check if keystrokes currently go to the note editor
+   * @returns {boolean}
    */
-  getEditorContent() {
-    const editEl = this.getNoteEditor();
-    return editEl ? editEl.textContent : null;
+  isEditorFocused() {
+    const editor = this.getNoteEditor();
+    return !!editor && this._document.activeElement === editor;
+  }
+
+  /**
+   * Focus the search input
+   */
+  focusSearchInput() {
+    this._document.querySelector(this._selectors.searchInput)?.focus();
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────────
+  // Semantic DOM Methods - Scrolling & Pointer
+  // ─────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * Scroll the white board so that the editing note and its menu are visible
+   */
+  revealEditingNote() {
+    const menu = this._document.querySelector(this._selectors.selectedNoteMenu);
+    const note = this.findClosestStickyNote(this.getNoteEditor());
+    for (const element of [menu, note]) {
+      element?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+  }
+
+  /**
+   * Scroll the white board so that a note is visible
+   * @param {string} noteId
+   */
+  revealNote(noteId) {
+    this._document
+      .querySelector(`${this._selectors.stickyNote}[data-note-id="${noteId}"]`)
+      ?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }
+
+  /**
+   * Translate a pointer event to white board coordinates
+   * @param {PointerEvent} event
+   * @returns {{x: number, y: number}}
+   */
+  getBoardPosition(event) {
+    const board = this._document.querySelector(this._selectors.whiteBoard);
+    return {
+      x: event.clientX + (board?.scrollLeft ?? 0),
+      y: event.clientY + (board?.scrollTop ?? 0),
+    };
+  }
+
+  /**
+   * Keep sending pointer events to the pressed element until release
+   * @param {PointerEvent} event
+   */
+  capturePointer(event) {
+    event.target?.setPointerCapture?.(event.pointerId);
+  }
+
+  // ─────────────────────────────────────────────────────────────────────────────
+  // Launch parameters
+  // ─────────────────────────────────────────────────────────────────────────────
+
+  /**
+   * Read the action the app was launched with (manifest shortcuts) and remove
+   * it from the address, so that a reload does not repeat it
+   * @returns {string|null}
+   */
+  consumeLaunchAction() {
+    const { search, pathname } = this._window.location;
+    const action = new URLSearchParams(search).get("action");
+    if (action) this._window.history.replaceState(null, "", pathname);
+    return action;
   }
 
   // ─────────────────────────────────────────────────────────────────────────────
@@ -126,6 +202,15 @@ class VmDom {
   }
 
   /**
+   * Check if an element is (part of) a button
+   * @param {HTMLElement} element
+   * @returns {boolean}
+   */
+  isButton(element) {
+    return !!element?.closest?.("button");
+  }
+
+  /**
    * Check if an element is in editing state
    * @param {HTMLElement} element - Element to check
    * @returns {boolean}
@@ -156,23 +241,5 @@ class VmDom {
       isOnSelectedNoteMenu: !!this.findClosestSelectedNoteMenu(target),
       stickyNoteElement: stickyNote,
     };
-  }
-
-  // ─────────────────────────────────────────────────────────────────────────────
-  // Low-level DOM Methods
-  // ─────────────────────────────────────────────────────────────────────────────
-
-  /**
-   * Move cursor to the end of a contenteditable element
-   * @param {HTMLElement} element
-   */
-  moveCursorToEnd(element) {
-    if (!element) return;
-    const range = this._document.createRange();
-    range.selectNodeContents(element);
-    range.collapse(false);
-    const sel = this._window.getSelection();
-    sel.removeAllRanges();
-    sel.addRange(range);
   }
 }

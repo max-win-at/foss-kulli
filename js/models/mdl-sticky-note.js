@@ -1,18 +1,29 @@
 /**
  * MdlStickyNote - Sticky Note Model
- * Represents a single sticky note with text and position
+ * The persisted data of a single sticky note
  */
 class MdlStickyNote {
   /**
    * @param {string} id - Unique identifier
    * @param {string} text - Note content
-   * @param {number} x - X position
-   * @param {number} y - Y position
+   * @param {number} x - Stored X position
+   * @param {number} y - Stored Y position
    * @param {string|Date} createdAt - Creation date
    * @param {boolean} deleted - Soft-delete flag
+   * @param {boolean} placed - True once the user arranged the board by hand,
+   *   i.e. x/y must be respected instead of being laid out automatically
+   * @param {number} z - Stacking order, the highest value is on top
    */
-  constructor(id, text, x, y, createdAt = new Date(), deleted = false) {
-    // Direct properties for Alpine reactivity
+  constructor(
+    id,
+    text,
+    x,
+    y,
+    createdAt = new Date(),
+    deleted = false,
+    placed = false,
+    z = 0,
+  ) {
     this.id = id;
     this.text = text;
     // Ensure x and y are valid numbers (default to 0 if undefined/null)
@@ -22,16 +33,7 @@ class MdlStickyNote {
     this.createdAt = new Date(createdAt);
     // Soft-delete flag - notes with deleted=true are hidden but kept in array
     this.deleted = deleted;
-  }
-
-  get formattedDate() {
-    return (
-      this.createdAt.toLocaleDateString() +
-      " " +
-      this.createdAt.toLocaleTimeString([], {
-        hour: "2-digit",
-        minute: "2-digit",
-      })
-    );
+    this.placed = placed;
+    this.z = z;
   }
 }

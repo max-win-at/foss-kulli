@@ -10,7 +10,7 @@ describe("SrvLocalStorage", () => {
   let srv;
 
   beforeEach(() => {
-    srv = new SrvLocalStorage(TEST_STORAGE_CONFIG);
+    srv = new SrvLocalStorage(TEST_STORAGE_CONFIG, localStorage);
   });
 
   // ─── saveNotes / loadNotes ───────────────────────────────────
@@ -41,6 +41,34 @@ describe("SrvLocalStorage", () => {
       expect(consoleSpy).toHaveBeenCalled();
 
       consoleSpy.mockRestore();
+    });
+
+    it.each(["null", "{}", '"text"'])("returns empty array for %s", (json) => {
+      localStorage.setItem(TEST_STORAGE_CONFIG.notesKey, json);
+      expect(srv.loadNotes()).toEqual([]);
+    });
+
+    it("reports whether notes could be stored", () => {
+      expect(srv.saveNotes([])).toBe(true);
+
+      const fullStorage = {
+        setItem: () => {
+          throw new Error("QuotaExceededError");
+        },
+      };
+      const consoleSpy = vi
+        .spyOn(console, "error")
+        .mockImplementation(() => {});
+      expect(
+        new SrvLocalStorage(TEST_STORAGE_CONFIG, fullStorage).saveNotes([]),
+      ).toBe(false);
+      consoleSpy.mockRestore();
+    });
+
+    it("recognizes storage events about notes", () => {
+      expect(srv.isNotesKey(TEST_STORAGE_CONFIG.notesKey)).toBe(true);
+      expect(srv.isNotesKey(null)).toBe(true); // storage cleared
+      expect(srv.isNotesKey(TEST_STORAGE_CONFIG.trashKey)).toBe(false);
     });
 
     it("overwrites previous data on save", () => {

@@ -25,7 +25,8 @@
   box-sizing: border-box;
 }
 
-.hidden {
+/* Hides elements until Alpine has taken control of their visibility */
+[x-cloak] {
   display: none !important;
 }
 
@@ -221,11 +222,20 @@ body {
   user-select: text;
 }
 
+/* Keeps the stacking order of notes (--note-z) below everything else */
+.sticky-notes {
+  position: absolute;
+  top: 0;
+  left: 0;
+  z-index: 1;
+}
+
 /* Sticky Note */
 .sticky-note {
   position: absolute;
   width: var(--note-width);
-  min-height: var(--note-height);
+  /* Fixed, so that long notes scroll instead of covering the notes below */
+  height: var(--note-height);
   background: #ffeb3b;
   /* Bright Yellow to match stack */
   padding: 16px;
@@ -240,8 +250,7 @@ body {
   transition:
     transform 0.2s ease,
     box-shadow 0.2s ease;
-  /* Base z-index for regular notes */
-  z-index: 1;
+  z-index: var(--note-z, 0);
 }
 
 .sticky-note:hover {
@@ -250,16 +259,27 @@ body {
     0 6px 12px rgba(0, 0, 0, 0.15),
     0 4px 8px rgba(0, 0, 0, 0.1);
   /* Raise hovered note above others */
-  z-index: 2;
+  z-index: 2147483647;
 }
 
 .sticky-note.editing {
   outline: 2px solid var(--fab-bg);
   /* Editing note should be on top */
   z-index: 10;
+  /* Off screen while hiding, when there is no note to take the position from */
+  left: -9999px;
 }
 
-.sticky-note.deleting {
+/* No hover effect, it would shift the note while editing or dragging */
+.sticky-note.editing:hover {
+  transform: none;
+}
+
+.sticky-note.editing.dragging {
+  box-shadow: 0 12px 24px rgba(0, 0, 0, 0.3);
+}
+
+.sticky-note.editing.deleting {
   transform: scale(1.15);
   opacity: 0;
   transition:
@@ -268,10 +288,22 @@ body {
   pointer-events: none;
 }
 
+/* Same text box as .note-content, so that text does not jump on edit */
 .note-editor {
-  min-height: 100%;
+  display: block;
+  width: 100%;
+  height: calc(100% - 10px);
+  margin: 10px 0 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  overflow-wrap: anywhere;
+  resize: none;
   outline: none;
   cursor: text;
+  scrollbar-width: thin;
 }
 
 /* Selected Note Menu Container */
@@ -294,6 +326,10 @@ body {
   flex-shrink: 0;
 }
 
+.action-fab.invisible {
+  visibility: hidden;
+}
+
 .action-fab .material-icons {
   transition:
     opacity 0.2s ease,
@@ -309,8 +345,14 @@ body {
 /* Drag Button */
 .btn-drag {
   cursor: grab;
+  /* Dragging must not scroll the board on touch devices */
+  touch-action: none;
   /* animation removed */
   transition: transform 0.2s;
+}
+
+.btn-drag:active {
+  cursor: grabbing;
 }
 
 /* Material Design FAB Buttons - Base Style */
@@ -347,8 +389,6 @@ body {
 
 .fab .material-icons,
 .pwa-install-button .material-icons {
-  font-size: 24px;
-}
   font-size: 24px;
 }
 
@@ -436,6 +476,13 @@ body {
   font-size: 20px;
 }
 
+.search-empty {
+  margin-top: 12px;
+  font-size: 14px;
+  color: #757575;
+  text-align: center;
+}
+
 /* About Popup */
 .popup-about {
   bottom: 96px;
@@ -487,8 +534,12 @@ body {
 }
 
 .note-content {
+  height: calc(100% - 10px);
   margin-top: 10px; /* Space for the date header */
   white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 
 /* ================================
@@ -595,24 +646,37 @@ body {
 }
 
 /* Offline Indicator */
-.offline-indicator {
+.offline-indicator,
+.save-error {
   position: fixed;
-  bottom: 0;
-  left: 0;
-  right: 0;
+  /* Between the FABs, not on top of them */
+  bottom: 24px;
+  left: 96px;
+  right: 96px;
+  max-width: 480px;
+  min-height: var(--fab-size);
+  margin: 0 auto;
   display: flex;
   align-items: center;
   justify-content: center;
   gap: 8px;
-  padding: 12px 24px;
+  padding: 8px 24px;
+  border-radius: 28px;
   background: linear-gradient(135deg, #ff6b6b, #ee5a5a);
   color: white;
   font-size: 14px;
   font-weight: 500;
   z-index: 10000;
+  pointer-events: none;
 }
 
-.offline-indicator .material-icons {
+.save-error {
+  bottom: auto;
+  top: 24px;
+}
+
+.offline-indicator .material-icons,
+.save-error .material-icons {
   font-size: 20px;
 }
 

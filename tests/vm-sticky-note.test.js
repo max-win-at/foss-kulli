@@ -54,47 +54,56 @@ describe("MdlStickyNote", () => {
       expect(note.x).toBe(0);
       expect(note.y).toBe(0);
     });
+
+    it("is not placed by hand by default", () => {
+      const note = new MdlStickyNote("note-1", "Hi", 0, 0);
+      expect(note.placed).toBe(false);
+      expect(note.z).toBe(0);
+    });
+  });
+});
+
+describe("VmStickyNote", () => {
+  const createNote = (text = "Hello", createdAt) =>
+    new VmStickyNote(new MdlStickyNote("note-1", text, 100, 200, createdAt));
+
+  it("starts at the stored position", () => {
+    const note = createNote();
+    expect([note.id, note.text]).toEqual(["note-1", "Hello"]);
+    expect([note.left, note.top]).toEqual([100, 200]);
   });
 
-  describe("formattedDate", () => {
-    it("returns a string containing the date and time", () => {
-      const note = new MdlStickyNote(
-        "note-1",
-        "Hello",
-        0,
-        0,
-        "2025-06-15T14:30:00Z",
-      );
-      const formatted = note.formattedDate;
+  it("displayAt leaves the stored position alone", () => {
+    const note = createNote();
+    note.displayAt(1, 2);
+    expect([note.left, note.top]).toEqual([1, 2]);
+    expect([note.model.x, note.model.y]).toEqual([100, 200]);
+    expect(note.model.placed).toBe(false);
+  });
 
-      expect(typeof formatted).toBe("string");
-      // Should contain a date portion and a time portion separated by space
-      expect(formatted).toContain(" ");
-    });
+  it("placeAt changes the stored position", () => {
+    const note = createNote();
+    note.placeAt(1, 2);
+    expect([note.left, note.top]).toEqual([1, 2]);
+    expect([note.model.x, note.model.y]).toEqual([1, 2]);
+    expect(note.model.placed).toBe(true);
+  });
 
-    it("formats time with 2-digit hour and minute", () => {
-      // Use a fixed date so we can check the time format
-      const note = new MdlStickyNote(
-        "note-1",
-        "Hello",
-        0,
-        0,
-        "2025-01-01T08:05:00Z",
-      );
-      const formatted = note.formattedDate;
+  it("isEmpty ignores whitespace", () => {
+    expect(createNote(" \n ").isEmpty).toBe(true);
+    expect(createNote("a").isEmpty).toBe(false);
+  });
 
-      // The time part should have hh:mm format (locale-dependent but 2-digit)
-      // We verify the formatted string is non-empty and reasonable
-      expect(formatted.length).toBeGreaterThan(5);
-    });
+  it("matches case-insensitive substrings, ignoring surrounding spaces", () => {
+    expect(createNote("Hello World").matches("lo wo")).toBe(true);
+    expect(createNote("Hello World").matches(" WORLD ")).toBe(true);
+    expect(createNote("a.*b").matches(".*")).toBe(true);
+    expect(createNote("Hello World").matches("xyz")).toBe(false);
+  });
 
-    it("handles dates created from ISO strings correctly", () => {
-      const iso = "2024-12-25T00:00:00Z";
-      const note = new MdlStickyNote("note-1", "Hello", 0, 0, iso);
-      const formatted = note.formattedDate;
-
-      expect(typeof formatted).toBe("string");
-      expect(formatted.length).toBeGreaterThan(0);
-    });
+  it("formattedDate contains date and time", () => {
+    const formatted = createNote("Hi", "2025-06-15T14:30:00Z").formattedDate;
+    expect(formatted).toContain("2025");
+    expect(formatted).toMatch(/\d{2}:\d{2}/);
   });
 });

@@ -3,30 +3,39 @@
  * Provides offline functionality and caching for PWA
  */
 
-const CACHE_NAME = "foss-kulli-v3";
-const STATIC_CACHE = "foss-kulli-static-v3";
-const DYNAMIC_CACHE = "foss-kulli-dynamic-v3";
+// Increase the version whenever the list of cached files changes
+const CACHE_NAME = "foss-kulli-v4";
 
-// Assets to cache immediately on install
+// Assets to cache immediately on install, relative to this file so the app
+// also works when hosted in a sub folder
 const STATIC_ASSETS = [
-  "/",
-  "/index.html",
-  "/css/styles.css",
-  "/js/app.js",
-  "/js/services/srv-local-storage.js",
-  "/js/viewmodels/vm-dom.js",
-  "/js/viewmodels/vm-sticky-note.js",
-  "/js/viewmodels/vm-white-board.js",
-  "/manifest.json",
-  "/icons/icon-192x192.png",
-  "/icons/icon-512x512.png",
+  "./",
+  "index.html",
+  "css/styles.css",
+  "js/app.js",
+  "js/models/mdl-sticky-note.js",
+  "js/services/srv-local-storage.js",
+  "js/viewmodels/vm-dom.js",
+  "js/viewmodels/vm-pwa.js",
+  "js/viewmodels/vm-sticky-note.js",
+  "js/viewmodels/vm-white-board.js",
+  "manifest.json",
+  "icons/icon.svg",
+  "icons/icon-192x192.png",
+  "icons/icon-512x512.png",
 ];
 
-// External resources to cache
+// External resources to cache, must match the URLs in index.html
 const EXTERNAL_ASSETS = [
   "https://fonts.googleapis.com/css2?family=Roboto:wght@300;400;500&display=swap",
-  "https://fonts.googleapis.com/icon?family=Material+Icons",
+  "https://cdn.tailwindcss.com",
+  "https://cdn.jsdelivr.net/npm/alpinejs@3.17.6/dist/cdn.min.js",
 ];
+
+// The buttons are unreadable without the icon font, so its font file is needed
+// right from the first visit
+const ICON_FONT_STYLES =
+  "https://fonts.googleapis.com/icon?family=Material+Icons";
 
 /**
  * Install event - cache static assets
@@ -36,35 +45,23 @@ self.addEventListener("install", (event) => {
 
   event.waitUntil(
     caches
-      .open(STATIC_CACHE)
+      .open(CACHE_NAME)
       .then((cache) => {
-        console.log("[SW] Caching static assets");
-        // Cache static assets, but don't fail if some are missing
-        return Promise.allSettled(
-          STATIC_ASSETS.map((url) =>
-            cache
-              .add(url)
-              .catch((err) => console.log(`[SW] Failed to cache ${url}:`, err)),
+        // Bypass the HTTP cache, a new version must not store old files
+        const requests = [
+          ...STATIC_ASSETS.map((url) => new Request(url, { cache: "reload" })),
+          ...EXTERNAL_ASSETS.map((url) => new Request(url, { mode: "no-cors" })),
+        ];
+        // Don't fail if some are missing
+        return Promise.allSettled([
+          cacheIconFont(cache),
+          ...requests.map((request) =>
+            fetch(request).then((response) => {
+              if (isCacheable(response)) return cache.put(request, response);
+              console.log(`[SW] Failed to cache ${request.url}`);
+            }),
           ),
-        );
-      })
-      .then(() => {
-        // Try to cache external assets separately
-        return caches.open(DYNAMIC_CACHE).then((cache) => {
-          return Promise.allSettled(
-            EXTERNAL_ASSETS.map((url) =>
-              fetch(url, { mode: "cors" })
-                .then((response) => {
-                  if (response.ok) {
-                    return cache.put(url, response);
-                  }
-                })
-                .catch((err) =>
-                  console.log(`[SW] Failed to cache external ${url}:`, err),
-                ),
-            ),
-          );
-        });
+        ]);
       })
       .then(() => {
         console.log("[SW] Installation complete");
@@ -72,6 +69,16 @@ self.addEventListener("install", (event) => {
       }),
   );
 });
+
+/**
+ * Cache the icon font: its stylesheet and the font files that it refers to
+ */
+async function cacheIconFont(cache) {
+  const styles = await fetch(ICON_FONT_STYLES);
+  await cache.put(ICON_FONT_STYLES, styles.clone());
+  const fontUrls = [...(await styles.text()).matchAll(/https:[^)"']+/g)];
+  await cache.addAll(fontUrls.map(([url]) => url));
+}
 
 /**
  * Activate event - clean up old caches
@@ -87,11 +94,7 @@ self.addEventListener("activate", (event) => {
           cacheNames
             .filter((name) => {
               // Delete old versions of our caches
-              return (
-                name.startsWith("foss-kulli-") &&
-                name !== STATIC_CACHE &&
-                name !== DYNAMIC_CACHE
-              );
+              return name.startsWith("foss-kulli-") && name !== CACHE_NAME;
             })
             .map((name) => {
               console.log(`[SW] Deleting old cache: ${name}`);
@@ -107,8 +110,10 @@ self.addEventListener("activate", (event) => {
 });
 
 /**
- * Fetch event - serve from cache, fallback to network
- * Strategy: Cache First with Network Fallback
+ * Fetch event
+ * - Fonts and images rarely change: cache first
+ * - Everything else is code that has to fit together: network first, so that
+ *   page, styles and scripts are always from the same version
  */
 self.addEventListener("fetch", (event) => {
   const { request } = event;
@@ -124,125 +129,74 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Handle Google Fonts specially (cache with network fallback)
-  if (
-    url.hostname.includes("fonts.googleapis.com") ||
-    url.hostname.includes("fonts.gstatic.com")
-  ) {
-    event.respondWith(
-      caches
-        .match(request)
-        .then((cachedResponse) => {
-          if (cachedResponse) {
-            return cachedResponse;
-          }
-          return fetch(request).then((networkResponse) => {
-            // Clone and cache the response
-            const responseClone = networkResponse.clone();
-            caches
-              .open(DYNAMIC_CACHE)
-              .then((cache) => cache.put(request, responseClone));
-            return networkResponse;
-          });
-        })
-        .catch(() => {
-          // Return empty response for fonts if offline
-          return new Response("", { status: 408, statusText: "Offline" });
-        }),
-    );
-    return;
-  }
+  const isStable =
+    url.hostname === "fonts.googleapis.com" ||
+    url.hostname === "fonts.gstatic.com" ||
+    request.destination === "image";
 
-  // Handle Tailwind CDN (network first, cache fallback)
-  if (url.hostname.includes("cdn.tailwindcss.com")) {
-    event.respondWith(
-      fetch(request)
-        .then((networkResponse) => {
-          const responseClone = networkResponse.clone();
-          caches
-            .open(DYNAMIC_CACHE)
-            .then((cache) => cache.put(request, responseClone));
-          return networkResponse;
-        })
-        .catch(() => {
-          return caches.match(request);
-        }),
-    );
-    return;
-  }
-
-  // For local JS files and HTML: Network first (ensure fresh code)
-  if (
-    url.pathname.endsWith(".js") ||
-    url.pathname.endsWith(".html") ||
-    url.pathname === "/"
-  ) {
-    event.respondWith(
-      fetch(request)
-        .then((networkResponse) => {
-          // Cache the fresh response
-          const responseClone = networkResponse.clone();
-          caches
-            .open(DYNAMIC_CACHE)
-            .then((cache) => cache.put(request, responseClone));
-          return networkResponse;
-        })
-        .catch(() => {
-          // Network failed, try cache
-          return caches.match(request);
-        }),
-    );
-    return;
-  }
-
-  // For other local assets: Cache first, network fallback
-  event.respondWith(
-    caches
-      .match(request)
-      .then((cachedResponse) => {
-        if (cachedResponse) {
-          // Return cached version but also update cache in background
-          fetchAndCache(request);
-          return cachedResponse;
-        }
-
-        // Not in cache, try network
-        return fetchAndCache(request);
-      })
-      .catch(() => {
-        // If both cache and network fail, show offline page for navigation
-        if (request.mode === "navigate") {
-          return caches.match("/index.html");
-        }
-        return new Response("Offline", {
-          status: 503,
-          statusText: "Service Unavailable",
-        });
-      }),
-  );
+  event.respondWith(isStable ? cacheFirst(request) : networkFirst(request));
 });
+
+/**
+ * Check if a response is worth caching. Opaque responses come from CDNs that
+ * are loaded without CORS, their status is not readable.
+ */
+function isCacheable(response) {
+  return response.ok || response.type === "opaque";
+}
 
 /**
  * Fetch from network and update cache
  */
 async function fetchAndCache(request) {
+  // Revalidate own files, otherwise the HTTP cache could mix app versions
+  const isOwn = request.url.startsWith(self.registration.scope);
+  const response = await fetch(request, isOwn ? { cache: "no-cache" } : {});
+  if (isCacheable(response)) {
+    try {
+      const cache = await caches.open(CACHE_NAME);
+      await cache.put(request, response.clone());
+    } catch (error) {
+      // Not being able to cache must not break the online app
+      console.log(`[SW] Failed to cache ${request.url}:`, error);
+    }
+  }
+  return response;
+}
+
+/**
+ * Find a cached response. Navigations fall back to the app page, whatever
+ * query parameters they have.
+ */
+async function matchCache(request) {
+  const cache = await caches.open(CACHE_NAME);
+  const response = await cache.match(request, { ignoreVary: true });
+  if (response || request.mode !== "navigate") return response;
+  return cache.match("index.html");
+}
+
+function offlineResponse() {
+  return new Response("Offline", {
+    status: 503,
+    statusText: "Service Unavailable",
+  });
+}
+
+async function networkFirst(request) {
   try {
-    const networkResponse = await fetch(request);
-
-    // Only cache successful responses
-    if (networkResponse.ok) {
-      const cache = await caches.open(DYNAMIC_CACHE);
-      cache.put(request, networkResponse.clone());
-    }
-
-    return networkResponse;
+    return await fetchAndCache(request);
   } catch (error) {
-    // Try to return from cache as last resort
-    const cachedResponse = await caches.match(request);
-    if (cachedResponse) {
-      return cachedResponse;
-    }
-    throw error;
+    return (await matchCache(request)) || offlineResponse();
+  }
+}
+
+async function cacheFirst(request) {
+  const cached = await matchCache(request);
+  if (cached) return cached;
+  try {
+    return await fetchAndCache(request);
+  } catch (error) {
+    return offlineResponse();
   }
 }
 
@@ -281,8 +235,8 @@ self.addEventListener("push", (event) => {
     const data = event.data.json();
     const options = {
       body: data.body || "You have a new notification",
-      icon: "/icons/icon-192x192.png",
-      badge: "/icons/icon-72x72.png",
+      icon: "icons/icon-192x192.png",
+      badge: "icons/icon-72x72.png",
       vibrate: [100, 50, 100],
       data: {
         dateOfArrival: Date.now(),
@@ -301,5 +255,5 @@ self.addEventListener("push", (event) => {
  */
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
-  event.waitUntil(clients.openWindow("/"));
+  event.waitUntil(clients.openWindow("./"));
 });

@@ -1,201 +1,191 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach } from "vitest";
+import { existsSync, readFileSync } from "fs";
+import { resolve } from "path";
 
-/**
- * Service Worker tests.
- *
- * The SW runs in a `self` (ServiceWorkerGlobalScope) context, not `window`.
- * We test the extractable logic by replicating the key function (fetchAndCache)
- * and verifying the event-handler routing logic.
- */
+const rootDir = resolve(__dirname, "..");
+const swCode = readFileSync(resolve(rootDir, "sw.js"), "utf-8");
+const html = readFileSync(resolve(rootDir, "index.html"), "utf-8");
+const SCOPE = "https://foss-kulli.test/app/";
+const absolute = (url) => new URL(url, SCOPE).href;
 
-// ─── Replicated fetchAndCache from sw.js ─────────────────────
-
-const DYNAMIC_CACHE = 'foss-kulli-dynamic-v1';
-const STATIC_CACHE = 'foss-kulli-static-v1';
-
-async function fetchAndCache(request, fetchFn, cacheStorage) {
-  try {
-    const networkResponse = await fetchFn(request);
-
-    if (networkResponse.ok) {
-      const cache = await cacheStorage.open(DYNAMIC_CACHE);
-      cache.put(request, networkResponse.clone());
-    }
-
-    return networkResponse;
-  } catch (error) {
-    const cachedResponse = await cacheStorage.match(request);
-    if (cachedResponse) {
-      return cachedResponse;
-    }
-    throw error;
+class FakeResponse {
+  constructor(body, { status = 200, type = "basic" } = {}) {
+    Object.assign(this, { body, status, type });
+    this.ok = status >= 200 && status < 300;
+  }
+  clone() {
+    return this;
+  }
+  text() {
+    return Promise.resolve(this.body);
   }
 }
 
-// ─── Cache cleanup logic from activate handler ───────────────
-
-function filterOldCaches(cacheNames) {
-  return cacheNames.filter((name) => {
-    return (
-      name.startsWith('foss-kulli-') &&
-      name !== STATIC_CACHE &&
-      name !== DYNAMIC_CACHE
-    );
-  });
-}
-
-// ─── Fetch routing logic ─────────────────────────────────────
-
-function classifyRequest(url, method) {
-  if (method !== 'GET') return 'skip';
-  if (!url.protocol.startsWith('http')) return 'skip';
-  if (
-    url.hostname.includes('fonts.googleapis.com') ||
-    url.hostname.includes('fonts.gstatic.com')
-  ) {
-    return 'google-fonts';
+class FakeRequest {
+  constructor(url, init = {}) {
+    Object.assign(this, { method: "GET", mode: "cors", destination: "" }, init);
+    this.url = absolute(url);
   }
-  if (url.hostname.includes('cdn.tailwindcss.com')) return 'tailwind-cdn';
-  return 'local';
 }
 
-// ────────────────────────────────────────────────────────────────
+/** Runs the real sw.js in a fake service worker scope */
+function runWorker(fetchMock) {
+  const urlOf = (request) => absolute(request.url ?? request);
+  const stores = new Map();
+  const caches = {
+    async open(name) {
+      if (!stores.has(name)) stores.set(name, new Map());
+      const store = stores.get(name);
+      return {
+        put: async (request, response) => void store.set(urlOf(request), response),
+        match: async (request) => store.get(urlOf(request)),
+        addAll: async (urls) => {
+          for (const url of urls) store.set(absolute(url), await fetchMock(url));
+        },
+      };
+    },
+    keys: async () => [...stores.keys()],
+    delete: async (name) => stores.delete(name),
+  };
+  const handlers = {};
+  const self = {
+    addEventListener: (name, handler) => (handlers[name] = handler),
+    skipWaiting: vi.fn(),
+    clients: { claim: vi.fn() },
+    registration: { scope: SCOPE },
+  };
+  new Function("self", "caches", "fetch", "Request", "Response", swCode)(
+    self,
+    caches,
+    fetchMock,
+    FakeRequest,
+    FakeResponse,
+  );
 
-describe('Service Worker - fetchAndCache', () => {
-  it('returns the network response on success', async () => {
-    const mockResponse = { ok: true, clone: () => mockResponse };
-    const fetchFn = vi.fn().mockResolvedValue(mockResponse);
-    const cachePut = vi.fn();
-    const cacheStorage = {
-      open: vi.fn().mockResolvedValue({ put: cachePut }),
-      match: vi.fn(),
+  return {
+    self,
+    stores,
+    /** Dispatches an event, returns what the worker responds or waits for */
+    async dispatch(name, event = {}) {
+      let result;
+      const keep = (promise) => (result = promise);
+      handlers[name]({ ...event, waitUntil: keep, respondWith: keep });
+      return result;
+    },
+  };
+}
+
+describe("Service Worker", () => {
+  let fetchMock;
+  let worker;
+  let isOnline;
+  const get = (url, init) =>
+    worker.dispatch("fetch", { request: new FakeRequest(url, init) });
+
+  beforeEach(() => {
+    vi.spyOn(console, "log").mockImplementation(() => {});
+    isOnline = true;
+    fetchMock = vi.fn(async (request) => {
+      if (!isOnline) throw new TypeError("Failed to fetch");
+      const url = request.url ?? request;
+      if (url.includes("icon?family")) {
+        return new FakeResponse("src: url(https://fonts.gstatic.com/i.ttf)");
+      }
+      return new FakeResponse(`network ${url}`);
+    });
+    worker = runWorker(fetchMock);
+  });
+
+  describe("install", () => {
+    const cachedUrls = async () => {
+      await worker.dispatch("install");
+      const [store] = worker.stores.values();
+      return [...store.keys()];
     };
 
-    const result = await fetchAndCache('request', fetchFn, cacheStorage);
+    it("caches every script and style of the page", async () => {
+      const urls = await cachedUrls();
+      const used = [
+        ...html.matchAll(/<script\b[^>]*?src="([^"]+)"/g),
+        ...html.matchAll(/<link\s[^>]*?href="([^"]+)"\s+rel="stylesheet"/g),
+        ...html.matchAll(/<link rel="stylesheet" href="([^"]+)"/g),
+      ].map(([, url]) => absolute(url));
 
-    expect(result).toBe(mockResponse);
-    expect(fetchFn).toHaveBeenCalledWith('request');
+      expect(used.length).toBeGreaterThan(10);
+      expect(urls).toEqual(expect.arrayContaining(used));
+      expect(urls).toContain("https://fonts.gstatic.com/i.ttf");
+    });
+
+    it("only lists files that exist", async () => {
+      const own = (await cachedUrls()).filter((url) => url.startsWith(SCOPE));
+      for (const url of own) {
+        const path = url.slice(SCOPE.length) || "index.html";
+        expect(existsSync(resolve(rootDir, path)), path).toBe(true);
+      }
+    });
+
+    it("succeeds if some files are missing", async () => {
+      isOnline = false;
+      await worker.dispatch("install");
+      expect(worker.self.skipWaiting).toHaveBeenCalled();
+    });
   });
 
-  it('caches successful responses', async () => {
-    const mockResponse = { ok: true, clone: () => 'cloned' };
-    const fetchFn = vi.fn().mockResolvedValue(mockResponse);
-    const cachePut = vi.fn();
-    const cacheStorage = {
-      open: vi.fn().mockResolvedValue({ put: cachePut }),
-      match: vi.fn(),
-    };
+  it("removes only its own old caches on activate", async () => {
+    await worker.dispatch("install");
+    const [current] = worker.stores.keys();
+    worker.stores.set("foss-kulli-static-v3", new Map());
+    worker.stores.set("other-app", new Map());
 
-    await fetchAndCache('request', fetchFn, cacheStorage);
+    await worker.dispatch("activate");
 
-    expect(cacheStorage.open).toHaveBeenCalledWith(DYNAMIC_CACHE);
-    expect(cachePut).toHaveBeenCalledWith('request', 'cloned');
+    expect([...worker.stores.keys()]).toEqual([current, "other-app"]);
   });
 
-  it('does not cache non-ok responses', async () => {
-    const mockResponse = { ok: false, clone: () => 'cloned' };
-    const fetchFn = vi.fn().mockResolvedValue(mockResponse);
-    const cacheStorage = {
-      open: vi.fn().mockResolvedValue({ put: vi.fn() }),
-      match: vi.fn(),
-    };
+  describe("fetch", () => {
+    it("prefers the network and falls back to the last known version", async () => {
+      expect((await get("js/app.js")).body).toContain("network");
+      fetchMock.mockResolvedValueOnce(new FakeResponse("newer"));
+      expect((await get("js/app.js")).body).toBe("newer");
+      isOnline = false;
+      expect((await get("js/app.js")).body).toBe("newer");
+    });
 
-    const result = await fetchAndCache('request', fetchFn, cacheStorage);
+    it("does not cache errors", async () => {
+      await get("css/styles.css");
+      fetchMock.mockResolvedValueOnce(new FakeResponse("", { status: 500 }));
+      expect((await get("css/styles.css")).status).toBe(500);
+      isOnline = false;
+      expect((await get("css/styles.css")).status).toBe(200);
+    });
 
-    expect(result).toBe(mockResponse);
-    expect(cacheStorage.open).not.toHaveBeenCalled();
-  });
+    it("opens the app offline, whatever the query", async () => {
+      await worker.dispatch("install");
+      isOnline = false;
+      const response = await get("?action=new", { mode: "navigate" });
+      expect(response.body).toContain("index.html");
+    });
 
-  it('falls back to cache when network fails', async () => {
-    const cachedResponse = { status: 200 };
-    const fetchFn = vi.fn().mockRejectedValue(new Error('Offline'));
-    const cacheStorage = {
-      open: vi.fn(),
-      match: vi.fn().mockResolvedValue(cachedResponse),
-    };
+    it("answers with an error if nothing is cached", async () => {
+      isOnline = false;
+      expect((await get("unknown.json")).status).toBe(503);
+    });
 
-    const result = await fetchAndCache('request', fetchFn, cacheStorage);
+    it("serves images and fonts from the cache", async () => {
+      for (const [url, init] of [
+        ["icons/icon.svg", { destination: "image" }],
+        ["https://fonts.gstatic.com/font.woff2", {}],
+      ]) {
+        await get(url, init);
+        fetchMock.mockClear();
+        expect((await get(url, init)).ok).toBe(true);
+        expect(fetchMock).not.toHaveBeenCalled();
+      }
+    });
 
-    expect(result).toBe(cachedResponse);
-  });
-
-  it('throws when both network and cache fail', async () => {
-    const fetchFn = vi.fn().mockRejectedValue(new Error('Offline'));
-    const cacheStorage = {
-      open: vi.fn(),
-      match: vi.fn().mockResolvedValue(null),
-    };
-
-    await expect(fetchAndCache('request', fetchFn, cacheStorage)).rejects.toThrow('Offline');
-  });
-});
-
-describe('Service Worker - cache cleanup (filterOldCaches)', () => {
-  it('identifies old foss-kulli caches for deletion', () => {
-    const cacheNames = [
-      'foss-kulli-static-v1',
-      'foss-kulli-dynamic-v1',
-      'foss-kulli-old-v0',
-      'foss-kulli-static-v0',
-      'other-app-cache',
-    ];
-
-    const toDelete = filterOldCaches(cacheNames);
-
-    expect(toDelete).toEqual(['foss-kulli-old-v0', 'foss-kulli-static-v0']);
-  });
-
-  it('returns empty array when only current caches exist', () => {
-    const cacheNames = ['foss-kulli-static-v1', 'foss-kulli-dynamic-v1'];
-
-    expect(filterOldCaches(cacheNames)).toEqual([]);
-  });
-
-  it('ignores caches from other apps', () => {
-    const cacheNames = ['other-cache', 'another-cache'];
-
-    expect(filterOldCaches(cacheNames)).toEqual([]);
-  });
-
-  it('handles empty cache list', () => {
-    expect(filterOldCaches([])).toEqual([]);
-  });
-});
-
-describe('Service Worker - request classification', () => {
-  it('skips non-GET requests', () => {
-    expect(classifyRequest(new URL('https://example.com'), 'POST')).toBe('skip');
-  });
-
-  it('skips non-http protocols', () => {
-    expect(classifyRequest(new URL('chrome-extension://abc/page'), 'GET')).toBe('skip');
-  });
-
-  it('classifies Google Fonts requests', () => {
-    expect(
-      classifyRequest(new URL('https://fonts.googleapis.com/css2'), 'GET'),
-    ).toBe('google-fonts');
-    expect(
-      classifyRequest(new URL('https://fonts.gstatic.com/font.woff2'), 'GET'),
-    ).toBe('google-fonts');
-  });
-
-  it('classifies Tailwind CDN requests', () => {
-    expect(
-      classifyRequest(new URL('https://cdn.tailwindcss.com/3.4.0'), 'GET'),
-    ).toBe('tailwind-cdn');
-  });
-
-  it('classifies local asset requests', () => {
-    expect(
-      classifyRequest(new URL('https://myapp.com/js/app.js'), 'GET'),
-    ).toBe('local');
-  });
-});
-
-describe('Service Worker - constants', () => {
-  it('uses versioned cache names', () => {
-    expect(STATIC_CACHE).toMatch(/^foss-kulli-static-v\d+$/);
-    expect(DYNAMIC_CACHE).toMatch(/^foss-kulli-dynamic-v\d+$/);
+    it("leaves other requests alone", async () => {
+      expect(await get("x", { method: "POST" })).toBeUndefined();
+      expect(await get("chrome-extension://abc/x.js")).toBeUndefined();
+    });
   });
 });

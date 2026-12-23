@@ -12,8 +12,13 @@ class VmPwa {
    * @param {string} config.swScope - Service worker scope
    */
   constructor(windowRef, navigatorRef, config) {
-    this._window = windowRef;
-    this._navigator = navigatorRef;
+    // Not enumerable: Alpine walks through all enumerable data of a component,
+    // and would follow these into everything that any script or browser
+    // extension has attached to the window
+    Object.defineProperties(this, {
+      _window: { value: windowRef, writable: true, configurable: true },
+      _navigator: { value: navigatorRef, writable: true, configurable: true },
+    });
     this._config = config;
 
     // Reactive state for Alpine bindings
@@ -32,8 +37,7 @@ class VmPwa {
    */
   init() {
     this._registerServiceWorker();
-    this._setupInstallPrompt();
-    this._setupNetworkStatus();
+    this.onNetworkStatusChange();
   }
 
   /**
@@ -77,36 +81,28 @@ class VmPwa {
   }
 
   /**
-   * Setup install prompt handler (A2HS - Add to Home Screen)
+   * Handle the browser offering installation (A2HS - Add to Home Screen)
+   * @param {Event} event - beforeinstallprompt event
    */
-  _setupInstallPrompt() {
-    this._window.addEventListener("beforeinstallprompt", (event) => {
-      event.preventDefault();
-      this._installPromptEvent = event;
-      this.showInstallButton = true;
-    });
-
-    this._window.addEventListener("appinstalled", () => {
-      console.log("[PWA] App was installed successfully");
-      this.showInstallButton = false;
-      this._installPromptEvent = null;
-    });
+  onBeforeInstallPrompt(event) {
+    event.preventDefault();
+    this._installPromptEvent = event;
+    this.showInstallButton = true;
   }
 
   /**
-   * Setup network status indicators
+   * Handle completed installation
    */
-  _setupNetworkStatus() {
-    const updateOnlineStatus = () => {
-      const isOnline = this._navigator.onLine;
-      this.showOfflineIndicator = !isOnline;
-    };
+  onAppInstalled() {
+    this.showInstallButton = false;
+    this._installPromptEvent = null;
+  }
 
-    this._window.addEventListener("online", updateOnlineStatus);
-    this._window.addEventListener("offline", updateOnlineStatus);
-
-    // Check initial status
-    updateOnlineStatus();
+  /**
+   * Handle going online or offline
+   */
+  onNetworkStatusChange() {
+    this.showOfflineIndicator = !this._navigator.onLine;
   }
 
   /**

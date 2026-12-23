@@ -1,7 +1,6 @@
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 
-// Test configuration - matches the values previously defined as static constants
-const TEST_CONFIG = {
+const CONFIG = {
   noteWidth: 180,
   noteHeight: 180,
   noteGap: 20,
@@ -9,1527 +8,800 @@ const TEST_CONFIG = {
   initialY: 24,
 };
 
+const NOWHERE = {
+  isOnStickyNote: false,
+  isOnEditingStickyNote: false,
+  isOnFab: false,
+  isOnPopup: false,
+  isOnEmptyStateContainer: false,
+  isOnSelectedNoteMenu: false,
+};
+
 /**
- * Helper: creates a VmWhiteBoard instance with mock dependencies.
+ * Creates a started VmWhiteBoard with mocked services.
+ * `watch(name)` calls the callbacks that the board registered with $watch.
  */
-function createBoard(opts = {}) {
-  const srvLocalStorage = {
-    saveNotes: vi.fn(),
-    loadNotes: vi.fn(() => []),
+function createBoard({ stored = [], width = 1024, config = CONFIG } = {}) {
+  const srv = {
+    saveNotes: vi.fn(() => true),
+    loadNotes: vi.fn(() => stored),
     moveToTrash: vi.fn(),
     cleanupTrash: vi.fn(),
-    loadTrash: vi.fn(() => []),
-    saveTrash: vi.fn(),
+    isNotesKey: vi.fn((key) => key === "notes"),
   };
-
-  let noteIdCounter = 0;
-  const noteFactory = (text, x, y) => {
-    const id = `note-${++noteIdCounter}`;
-    return new MdlStickyNote(id, text, x, y);
-  };
-
   const vmDom = {
-    viewportWidth: 1024,
-    viewportHeight: 768,
-    focusEditorWithContent: vi.fn(() => true),
-    getEditorContent: vi.fn(() => ""),
-    moveCursorToEnd: vi.fn(),
-    analyzeClickTarget: vi.fn(() => ({
-      isOnStickyNote: false,
-      isOnEditingStickyNote: false,
-      isOnFab: false,
-      isOnPopup: false,
-      isOnEmptyStateContainer: false,
-      isOnSelectedNoteMenu: false,
-      stickyNoteElement: null,
-    })),
-    findClosestStickyNote: vi.fn(() => null),
-    findClosestFab: vi.fn(() => null),
-    findClosestPopup: vi.fn(() => null),
-    findClosestEmptyStateContainer: vi.fn(() => null),
-    findClosestSelectedNoteMenu: vi.fn(() => null),
-    isElementEditing: vi.fn(() => false),
-    getNoteEditor: vi.fn(() => null),
+    viewportWidth: width,
+    focusEditor: vi.fn(),
+    isEditorFocused: vi.fn(() => false),
+    focusSearchInput: vi.fn(),
+    revealEditingNote: vi.fn(),
+    revealNote: vi.fn(),
+    getBoardPosition: vi.fn((e) => ({ x: e.clientX, y: e.clientY })),
+    capturePointer: vi.fn(),
+    consumeLaunchAction: vi.fn(() => null),
+    isButton: vi.fn(() => false),
+    analyzeClickTarget: vi.fn(() => NOWHERE),
   };
 
-  const config = opts.config || TEST_CONFIG;
+  let counter = 0;
+  const factory = (data) =>
+    new VmStickyNote(
+      new MdlStickyNote(
+        data.id ?? `new-${++counter}`,
+        data.text,
+        data.x,
+        data.y,
+        data.createdAt,
+        data.deleted,
+        data.placed,
+        data.z,
+      ),
+    );
 
-  const board = new VmWhiteBoard(
-    opts.noteFactory || noteFactory,
-    opts.srvLocalStorage || srvLocalStorage,
-    vmDom,
-    config,
-  );
+  const board = new VmWhiteBoard(factory, srv, vmDom, config);
+  const watchers = {};
+  board.$watch = (name, callback) => (watchers[name] = callback);
+  board.$nextTick = (callback) => callback();
+  board.init();
 
-  // Override Alpine-specific methods that don't exist in tests
-  board.$nextTick = (fn) => fn();
-  board.$refs = { noteEditor: null };
-
-  // Set a usable viewport width
-  board.viewportWidth = opts.viewportWidth || 1024;
-
-  return {
-    board,
-    srvLocalStorage,
-    vmDom,
-    noteFactory: opts.noteFactory || noteFactory,
-    config,
-  };
+  return { board, srv, vmDom, watch: (name) => watchers[name]() };
 }
 
-// ────────────────────────────────────────────────────────────────
-// Pure Logic Functions
-// ────────────────────────────────────────────────────────────────
+const data = (id, text = id, extra = {}) => ({ id, text, x: 0, y: 0, ...extra });
+const placed = (id, x, y, extra = {}) =>
+  data(id, id, { x, y, placed: true, ...extra });
+const shownAt = (board) =>
+  board.visibleNotes.map((note) => [note.left, note.top]);
+const storedAt = (board) =>
+  board.visibleNotes.map((note) => [note.model.x, note.model.y]);
+const ids = (board) => board.visibleNotes.map((note) => note.id);
+const key = (name, extra = {}) => ({
+  key: name,
+  preventDefault: vi.fn(),
+  ...extra,
+});
+const pointer = (x, y, extra = {}) => ({
+  clientX: x,
+  clientY: y,
+  pointerId: 1,
+  button: 0,
+  ...extra,
+});
 
 describe("VmWhiteBoard", () => {
-  describe("matchesSearch", () => {
-    it("returns true when query is empty", () => {
-      const { board } = createBoard();
-      board.searchQuery = "";
-
-      expect(board.matchesSearch({ text: "anything" })).toBe(true);
-    });
-
-    it("returns true when query is whitespace-only", () => {
-      const { board } = createBoard();
-      board.searchQuery = "   ";
-
-      expect(board.matchesSearch({ text: "anything" })).toBe(true);
-    });
-
-    it("returns false when note is null", () => {
-      const { board } = createBoard();
-      board.searchQuery = "test";
-
-      // Note: matchesSearch now checks deleted flag first, so null note throws
-      // This test verifies the function handles null gracefully
-      expect(() => board.matchesSearch(null)).toThrow();
-    });
-
-    it("returns false when note.text is null", () => {
-      const { board } = createBoard();
-      board.searchQuery = "test";
-
-      expect(board.matchesSearch({ text: null })).toBe(false);
-    });
-
-    it("returns false when note.text is undefined", () => {
-      const { board } = createBoard();
-      board.searchQuery = "test";
-
-      expect(board.matchesSearch({ text: undefined })).toBe(false);
-    });
-
-    it("performs case-insensitive match", () => {
-      const { board } = createBoard();
-      board.searchQuery = "HELLO";
-
-      expect(board.matchesSearch({ text: "hello world" })).toBe(true);
-    });
-
-    it("matches substring", () => {
-      const { board } = createBoard();
-      board.searchQuery = "llo";
-
-      expect(board.matchesSearch({ text: "hello world" })).toBe(true);
-    });
-
-    it("returns false when text does not contain query", () => {
-      const { board } = createBoard();
-      board.searchQuery = "xyz";
-
-      expect(board.matchesSearch({ text: "hello world" })).toBe(false);
-    });
-
-    it("handles special characters in query", () => {
-      const { board } = createBoard();
-      board.searchQuery = "(test)";
-
-      expect(board.matchesSearch({ text: "this is a (test) note" })).toBe(true);
-      expect(board.matchesSearch({ text: "no match here" })).toBe(false);
-    });
-
-    it("matches empty note text only when query is empty", () => {
-      const { board } = createBoard();
-
-      board.searchQuery = "";
-      expect(board.matchesSearch({ text: "" })).toBe(true);
-
-      board.searchQuery = "a";
-      expect(board.matchesSearch({ text: "" })).toBe(false);
-    });
+  beforeEach(() => {
+    vi.useFakeTimers();
   });
 
-  // ────────────────────────────────────────────────────────────
+  afterEach(() => {
+    vi.useRealTimers();
+  });
 
-  describe("getNextNotePosition", () => {
-    it("returns initialX, initialY when no notes exist", () => {
-      const { board } = createBoard();
+  // ─── init / persistence ──────────────────────────────────────
 
-      const pos = board.getNextNotePosition();
+  describe("init", () => {
+    it("cleans the trash and creates viewmodels for stored notes", () => {
+      const { board, srv } = createBoard({ stored: [data("a"), data("b")] });
+      expect(srv.cleanupTrash).toHaveBeenCalledWith(30);
+      expect(board.stickyNotes[0]).toBeInstanceOf(VmStickyNote);
+      expect(ids(board)).toEqual(["a", "b"]);
+    });
 
-      expect(pos).toEqual({
-        x: TEST_CONFIG.initialX,
-        y: TEST_CONFIG.initialY,
+    it("ignores deleted, empty and broken entries", () => {
+      const { board } = createBoard({
+        stored: [
+          data("a"),
+          data("b", "b", { deleted: true }),
+          data("c", "  "),
+          { id: "d" },
+          null,
+        ],
       });
+      expect(ids(board)).toEqual(["a"]);
     });
 
-    it("places next note to the right of the last note", () => {
-      const { board } = createBoard();
-      board.notes = [new MdlStickyNote("n1", "Hi", 240, 24)];
-
-      const pos = board.getNextNotePosition();
-
-      expect(pos.x).toBe(240 + TEST_CONFIG.noteWidth + TEST_CONFIG.noteGap);
-      expect(pos.y).toBe(24);
+    it("gives notes with a duplicate id a new one", () => {
+      const { board } = createBoard({ stored: [data("a", "1"), data("a", "2")] });
+      expect(ids(board)).toEqual(["a", "new-1"]);
     });
 
-    it("wraps to the next row when viewport overflows", () => {
-      const { board } = createBoard({ viewportWidth: 500 });
-      board.viewportWidth = 500;
-      // Place a note near the right edge
-      board.notes = [new MdlStickyNote("n1", "Hi", 300, 24)];
-
-      const pos = board.getNextNotePosition();
-
-      // newX = 300 + 180 + 20 = 500, but 500 + 180 > 500 - 20 = 480, so wraps
-      expect(pos.y).toBeGreaterThan(24);
-    });
-
-    it("uses initialX for wrapped rows beside the stack area", () => {
-      const { board } = createBoard({ viewportWidth: 500 });
-      board.viewportWidth = 500;
-      // Note at y=24 (within stack area), wrapping keeps initialX
-      board.notes = [new MdlStickyNote("n1", "Hi", 300, 24)];
-
-      const pos = board.getNextNotePosition();
-      const stackBottom = 24 + 180; // 204
-
-      // If nextRowY <= stackBottom, startX = initialX
-      // nextRowY = 24 + 180 + 20 = 224 > 204, so it's below stack -> noteGap
-      expect(pos.x).toBe(TEST_CONFIG.noteGap);
-    });
-
-    it("uses noteGap for wrapped rows below the stack area", () => {
-      const { board } = createBoard({ viewportWidth: 500 });
-      board.viewportWidth = 500;
-      // Place note well below the stack
-      board.notes = [new MdlStickyNote("n1", "Hi", 300, 300)];
-
-      const pos = board.getNextNotePosition();
-
-      // nextRowY = 300 + 180 + 20 = 500, well below stackBottom (204)
-      expect(pos.x).toBe(TEST_CONFIG.noteGap);
-    });
-
-    it("includes the editing note in position calculations", () => {
-      // With the new approach, editingNote is in the notes array, so
-      // getNextNotePosition automatically considers it
-      const { board } = createBoard();
-      const editingNote = new MdlStickyNote("editing", "Draft", 240, 24);
-      board.notes = [editingNote];
-      board.editingNote = editingNote;
-
-      const pos = board.getNextNotePosition();
-
-      // Should calculate relative to the editing note
-      expect(pos.x).toBe(240 + TEST_CONFIG.noteWidth + TEST_CONFIG.noteGap);
-    });
-
-    it("handles multiple notes filling a row", () => {
-      const { board } = createBoard({ viewportWidth: 800 });
-      board.viewportWidth = 800;
-      // Place notes to fill the first row
-      board.notes = [
-        new MdlStickyNote("n1", "A", 240, 24),
-        new MdlStickyNote("n2", "B", 440, 24),
-      ];
-
-      const pos = board.getNextNotePosition();
-      // 440 + 180 + 20 = 640 => 640 + 180 = 820 > 800 - 20 = 780 → wraps
-      expect(pos.y).toBe(24 + TEST_CONFIG.noteHeight + TEST_CONFIG.noteGap);
+    it("does not write to the storage", () => {
+      const { srv } = createBoard({ stored: [data("a")] });
+      expect(srv.saveNotes).not.toHaveBeenCalled();
     });
   });
 
-  // ────────────────────────────────────────────────────────────
-
-  describe("rearrangeNotes", () => {
-    it("does nothing when there are no notes", () => {
-      const { board, srvLocalStorage } = createBoard();
-      board.notes = [];
-
-      board.rearrangeNotes();
-
-      // save() is not called because the method returns early
-      expect(srvLocalStorage.saveNotes).not.toHaveBeenCalled();
+  describe("save", () => {
+    it("stores the models", () => {
+      const { board, srv } = createBoard({ stored: [data("a")] });
+      board.save();
+      expect(srv.saveNotes).toHaveBeenCalledWith([board.stickyNotes[0].model]);
     });
 
-    it("repositions notes to fit the viewport", () => {
-      const { board } = createBoard({ viewportWidth: 500 });
-      board.viewportWidth = 500;
-      board.notes = [
-        new MdlStickyNote("n1", "A", 0, 0),
-        new MdlStickyNote("n2", "B", 0, 0),
-        new MdlStickyNote("n3", "C", 0, 0),
-      ];
-
-      board.rearrangeNotes();
-
-      // First note starts at initialX, initialY
-      expect(board.notes[0].x).toBe(TEST_CONFIG.initialX);
-      expect(board.notes[0].y).toBe(TEST_CONFIG.initialY);
-      // Subsequent notes are positioned correctly
-      expect(board.notes[1].y).toBeGreaterThanOrEqual(TEST_CONFIG.initialY);
+    it("exposes failures until saving works again", () => {
+      const { board, srv } = createBoard();
+      srv.saveNotes.mockReturnValueOnce(false);
+      board.save();
+      expect(board.isSaveFailed).toBe(true);
+      board.save();
+      expect(board.isSaveFailed).toBe(false);
     });
 
-    it("calls save() after rearranging", () => {
-      const { board, srvLocalStorage } = createBoard();
-      board.notes = [new MdlStickyNote("n1", "A", 0, 0)];
-
-      board.rearrangeNotes();
-
-      expect(srvLocalStorage.saveNotes).toHaveBeenCalled();
-    });
-
-    it("includes the editing note in the layout", () => {
-      // With the new approach, editingNote is in the notes array
-      const { board } = createBoard({ viewportWidth: 1024 });
-      board.viewportWidth = 1024;
-      const note1 = new MdlStickyNote("n1", "A", 0, 0);
-      const editingNote = new MdlStickyNote("editing", "Draft", 0, 0);
-      board.notes = [note1, editingNote];
-      board.editingNote = editingNote;
-
-      board.rearrangeNotes();
-
-      // Both notes should be repositioned
-      expect(board.notes[0].x).toBe(TEST_CONFIG.initialX);
-      expect(board.notes[1].x).toBe(
-        TEST_CONFIG.initialX + TEST_CONFIG.noteWidth + TEST_CONFIG.noteGap,
-      );
-    });
-
-    it("applies Smart Wrap below the stack area", () => {
-      const { board } = createBoard({ viewportWidth: 460 });
-      board.viewportWidth = 460;
-      // With viewport=460, initialX=240, one note fits per row in the stack zone
-      // Layout: n1 at (240,24), n2 wraps to (20,224), n3 fits at (220,224)
-      board.notes = [
-        new MdlStickyNote("n1", "A", 0, 0),
-        new MdlStickyNote("n2", "B", 0, 0),
-        new MdlStickyNote("n3", "C", 0, 0),
-      ];
-
-      board.rearrangeNotes();
-
-      const stackBottom = 24 + 180;
-      // n1 stays in the stack zone
-      expect(board.notes[0].x).toBe(TEST_CONFIG.initialX);
-      expect(board.notes[0].y).toBe(TEST_CONFIG.initialY);
-
-      // n2 is the first note on the wrapped row below the stack,
-      // so it starts at noteGap (not initialX)
-      expect(board.notes[1].x).toBe(TEST_CONFIG.noteGap);
-      expect(board.notes[1].y).toBeGreaterThan(stackBottom);
-
-      // n3 fits on the same row as n2
-      expect(board.notes[2].y).toBe(board.notes[1].y);
+    it("saveDraft only saves while editing", () => {
+      const { board, srv } = createBoard();
+      board.saveDraft();
+      expect(srv.saveNotes).not.toHaveBeenCalled();
+      board.startEditing("a");
+      board.saveDraft();
+      expect(srv.saveNotes).toHaveBeenCalledTimes(1);
     });
   });
 
-  // ────────────────────────────────────────────────────────────
+  describe("onStorageChange", () => {
+    it("reloads notes, but keeps the one being edited", () => {
+      const { board, srv } = createBoard({ stored: [data("a"), data("b")] });
+      board.editNoteById("a");
+      board.updateEditingText("a, edited here");
+      srv.loadNotes.mockReturnValue([data("a"), data("c")]);
 
-  describe("applySearchFilter / restorePositions", () => {
-    it("restores positions when query is cleared", () => {
-      const { board } = createBoard();
-      board.notes = [
-        new MdlStickyNote("n1", "Hello", 100, 200),
-        new MdlStickyNote("n2", "World", 300, 400),
-      ];
+      board.onStorageChange({ key: "notes" });
 
-      // Set a search query to save original positions
-      board.searchQuery = "Hello";
-      board.applySearchFilter();
-
-      // Positions should have changed for matching notes
-      // Now clear the search
-      board.searchQuery = "";
-      board.applySearchFilter();
-
-      // Positions should be restored
-      expect(board.notes[0].x).toBe(100);
-      expect(board.notes[0].y).toBe(200);
-      expect(board.notes[1].x).toBe(300);
-      expect(board.notes[1].y).toBe(400);
+      expect(board.visibleNotes.map((n) => n.text)).toEqual([
+        "a, edited here",
+        "c",
+      ]);
     });
 
-    it("saves original positions before first filter", () => {
-      const { board } = createBoard();
-      board.notes = [new MdlStickyNote("n1", "Match", 111, 222)];
-
-      board.searchQuery = "Match";
-      board.applySearchFilter();
-
-      // The _originalPositions should have been saved
-      expect(board._originalPositions).toBeTruthy();
-      expect(board._originalPositions.get("n1")).toEqual({ x: 111, y: 222 });
+    it("keeps a new note that no other tab knows", () => {
+      const { board, srv } = createBoard();
+      board.startEditing("new");
+      srv.loadNotes.mockReturnValue([data("a")]);
+      board.onStorageChange({ key: "notes" });
+      expect(board.visibleNotes.map((n) => n.text)).toEqual(["a", "new"]);
     });
 
-    it("does not overwrite original positions on subsequent filters", () => {
-      const { board } = createBoard();
-      board.notes = [new MdlStickyNote("n1", "Hello World", 111, 222)];
-
-      // First filter - saves originals
-      board.searchQuery = "Hello";
-      board.applySearchFilter();
-
-      // Note position changes
-      const posAfterFirstFilter = { x: board.notes[0].x, y: board.notes[0].y };
-
-      // Second filter - should NOT overwrite originals
-      board.searchQuery = "World";
-      board.applySearchFilter();
-
-      // Original should still be 111, 222 (not posAfterFirstFilter)
-      expect(board._originalPositions.get("n1")).toEqual({ x: 111, y: 222 });
-    });
-
-    it("filters notes by search match and sorts by createdAt descending", () => {
-      const { board } = createBoard({ viewportWidth: 2000 });
-      board.viewportWidth = 2000;
-
-      const older = new MdlStickyNote("n1", "Match older", 0, 0, "2024-01-01");
-      const newer = new MdlStickyNote("n2", "Match newer", 0, 0, "2025-06-01");
-      const noMatch = new MdlStickyNote("n3", "No result", 0, 0);
-      board.notes = [older, newer, noMatch];
-
-      board.searchQuery = "Match";
-      board.applySearchFilter();
-
-      // newer should be positioned first (leftmost) because it sorts descending
-      expect(newer.x).toBeLessThanOrEqual(older.x);
-    });
-
-    it("restorePositions no-ops when no positions are saved", () => {
-      const { board } = createBoard();
-      board.notes = [new MdlStickyNote("n1", "Hi", 50, 60)];
-
-      board.restorePositions();
-
-      // Nothing should change
-      expect(board.notes[0].x).toBe(50);
-      expect(board.notes[0].y).toBe(60);
-    });
-
-    it("clears _originalPositions after restoring", () => {
-      const { board } = createBoard();
-      board.notes = [new MdlStickyNote("n1", "Hi", 50, 60)];
-
-      board.searchQuery = "Hi";
-      board.applySearchFilter();
-      expect(board._originalPositions).toBeTruthy();
-
-      board.searchQuery = "";
-      board.applySearchFilter();
-      expect(board._originalPositions).toBeNull();
+    it("ignores other keys", () => {
+      const { board, srv } = createBoard({ stored: [data("a")] });
+      srv.loadNotes.mockReturnValue([]);
+      board.onStorageChange({ key: "other" });
+      expect(ids(board)).toEqual(["a"]);
     });
   });
 
-  // ────────────────────────────────────────────────────────────
+  // ─── Layout ──────────────────────────────────────────────────
 
-  describe("clearSearch", () => {
-    it("resets searchQuery to empty string", () => {
-      const { board } = createBoard();
-      board.searchQuery = "something";
+  describe("automatic layout", () => {
+    const five = ["a", "b", "c", "d", "e"].map((id) => data(id));
 
-      board.clearSearch();
-
-      expect(board.searchQuery).toBe("");
+    it("fills rows, starting below the stack from the second row on", () => {
+      const { board } = createBoard({ stored: five, width: 860 });
+      expect(shownAt(board)).toEqual([
+        [240, 24],
+        [440, 24],
+        [640, 24],
+        [20, 224],
+        [220, 224],
+      ]);
     });
 
-    it("restores original positions", () => {
-      const { board } = createBoard();
-      board.notes = [new MdlStickyNote("n1", "Hi", 77, 88)];
+    it("starts below the stack if there is no space beside it", () => {
+      const { board } = createBoard({ stored: five.slice(0, 2), width: 375 });
+      expect(shownAt(board)).toEqual([
+        [20, 224],
+        [20, 424],
+      ]);
+    });
 
-      board.searchQuery = "Hi";
-      board.applySearchFilter();
+    it("always advances, even if nothing fits", () => {
+      const { board } = createBoard({ stored: five.slice(0, 2), width: 100 });
+      expect(shownAt(board)).toEqual([
+        [20, 224],
+        [20, 424],
+      ]);
+    });
 
-      board.clearSearch();
+    it("follows the viewport without touching stored positions", () => {
+      const { board, vmDom, srv, watch } = createBoard({ stored: five });
+      vmDom.viewportWidth = 375;
+      watch("_vmDom.viewportWidth");
+      expect(shownAt(board)[0]).toEqual([20, 224]);
+      expect(storedAt(board)[0]).toEqual([0, 0]);
+      expect(srv.saveNotes).not.toHaveBeenCalled();
+    });
 
-      expect(board.notes[0].x).toBe(77);
-      expect(board.notes[0].y).toBe(88);
+    it("uses the injected config", () => {
+      const { board } = createBoard({
+        stored: five.slice(0, 2),
+        config: { ...CONFIG, noteWidth: 100, noteGap: 10, initialX: 300 },
+      });
+      expect(shownAt(board)).toEqual([
+        [300, 24],
+        [410, 24],
+      ]);
     });
   });
 
-  // ────────────────────────────────────────────────────────────
-  // State Management
-  // ────────────────────────────────────────────────────────────
-
-  describe("confirmEditing", () => {
-    it("keeps editing note in notes[] if text is non-empty", () => {
-      // With the new approach, notes stay in array during editing
-      const { board } = createBoard();
-      const note = new MdlStickyNote("n1", "Hello", 10, 20);
-      board.notes = [note];
-      board.editingNote = note;
-
-      board.confirmEditing();
-
-      expect(board.notes).toHaveLength(1);
-      expect(board.notes[0].text).toBe("Hello");
+  describe("board arranged by hand", () => {
+    it("shows stored positions", () => {
+      const { board } = createBoard({
+        stored: [placed("a", 500, 300), placed("b", 7, 9)],
+      });
+      expect(shownAt(board)).toEqual([
+        [500, 300],
+        [7, 9],
+      ]);
     });
 
-    it("does not add editing note if text is empty or whitespace", () => {
-      const { board } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "   ", 10, 20);
+    it("flows only as long as the viewport is too narrow", () => {
+      const { board, vmDom, watch } = createBoard({
+        stored: [placed("a", 500, 300), placed("b", 7, 9)],
+      });
+      vmDom.viewportWidth = 600;
+      watch("_vmDom.viewportWidth");
+      expect(shownAt(board)).toEqual([
+        [240, 24],
+        [20, 224],
+      ]);
+      expect(storedAt(board)).toEqual([
+        [500, 300],
+        [7, 9],
+      ]);
 
-      board.confirmEditing();
-
-      expect(board.notes).toHaveLength(0);
+      vmDom.viewportWidth = 1024;
+      watch("_vmDom.viewportWidth");
+      expect(shownAt(board)).toEqual(storedAt(board));
     });
 
-    it("calls save() after confirming", () => {
-      const { board, srvLocalStorage } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Hello", 10, 20);
-
-      board.confirmEditing();
-
-      expect(srvLocalStorage.saveNotes).toHaveBeenCalled();
+    it("places new notes right of the newest one", () => {
+      const { board } = createBoard({ stored: [placed("a", 300, 400)] });
+      board.createNote("new");
+      expect(shownAt(board)[1]).toEqual([500, 400]);
+      expect(board.stickyNotes[1].model.placed).toBe(true);
     });
 
-    it("clears editingNote to null", () => {
-      const { board } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Hello", 10, 20);
+    it("starts a new row if that spot is taken or outside", () => {
+      const taken = createBoard({
+        stored: [placed("a", 550, 450), placed("b", 300, 400)],
+      }).board;
+      expect(taken.getNextNotePosition()).toEqual({ x: 20, y: 650 });
 
-      board.confirmEditing();
+      const outside = createBoard({ stored: [placed("a", 800, 400)] }).board;
+      expect(outside.getNextNotePosition()).toEqual({ x: 20, y: 600 });
+    });
+  });
 
+  // ─── Search ──────────────────────────────────────────────────
+
+  describe("search", () => {
+    const stored = [
+      placed("old match", 500, 300, { createdAt: "2024-01-01" }),
+      placed("other", 100, 500, { createdAt: "2024-02-01" }),
+      placed("new match", 700, 300, { createdAt: "2024-03-01" }),
+    ];
+    const search = ({ board, watch }, query) => {
+      board.searchQuery = query;
+      watch("searchQuery");
+    };
+
+    it("shows only matches, newest first from the start of the board", () => {
+      const context = createBoard({ stored });
+      search(context, "MATCH");
+      const [oldMatch, other, newMatch] = context.board.stickyNotes;
+
+      expect([newMatch.left, newMatch.top]).toEqual([240, 24]);
+      expect([oldMatch.left, oldMatch.top]).toEqual([440, 24]);
+      expect(context.board.isNoteVisible(other)).toBe(false);
+      expect(context.board.isNoteVisible(newMatch)).toBe(true);
+    });
+
+    it("does not touch stored positions, even if something is saved", () => {
+      const context = createBoard({ stored });
+      search(context, "match");
+      context.board.save();
+      expect(
+        context.srv.saveNotes.mock.calls[0][0].map((m) => [m.x, m.y]),
+      ).toEqual([
+        [500, 300],
+        [100, 500],
+        [700, 300],
+      ]);
+    });
+
+    it.each(["toggleSearch", "closePopups", "toggleAbout", "clearSearch"])(
+      "%s brings all notes back",
+      (method) => {
+        const context = createBoard({ stored });
+        context.board.toggleSearch();
+        search(context, "match");
+        context.board[method]();
+        expect(context.board.searchQuery).toBe("");
+        expect(shownAt(context.board)).toEqual(storedAt(context.board));
+      },
+    );
+
+    it("treats a blank query as no search", () => {
+      const context = createBoard({ stored });
+      search(context, "   ");
+      expect(context.board.isSearching).toBe(false);
+      expect(shownAt(context.board)).toEqual(storedAt(context.board));
+    });
+
+    it("knows when nothing matches", () => {
+      const context = createBoard({ stored });
+      expect(context.board.hasNoSearchResults).toBe(false);
+      search(context, "match");
+      expect(context.board.hasNoSearchResults).toBe(false);
+      search(context, "xyz");
+      expect(context.board.hasNoSearchResults).toBe(true);
+    });
+
+    it("never matches deleted notes", () => {
+      const { board } = createBoard({ stored });
+      board.stickyNotes[0].model.deleted = true;
+      expect(board.matchesSearch(board.stickyNotes[0])).toBe(false);
+    });
+
+    it("focuses the input and finishes editing when opened", () => {
+      const { board, vmDom } = createBoard();
+      board.startEditing("a");
+      board.toggleSearch();
+      vi.runAllTimers();
       expect(board.editingNote).toBeNull();
+      expect(board.isSearchOpen).toBe(true);
+      expect(vmDom.focusSearchInput).toHaveBeenCalled();
     });
 
-    it("no-ops when editingNote is null", () => {
-      const { board, srvLocalStorage } = createBoard();
-      board.editingNote = null;
-
-      board.confirmEditing();
-
-      expect(board.notes).toHaveLength(0);
-      expect(srvLocalStorage.saveNotes).not.toHaveBeenCalled();
-    });
-  });
-
-  // ────────────────────────────────────────────────────────────
-
-  describe("cancelEditing", () => {
-    it("keeps editing note in notes[] if text is non-empty", () => {
-      // With the new approach, notes stay in array during editing
-      const { board } = createBoard();
-      const note = new MdlStickyNote("n1", "Draft", 10, 20);
-      board.notes = [note];
-      board.editingNote = note;
-
-      board.cancelEditing();
-
-      expect(board.notes).toHaveLength(1);
-      expect(board.notes[0].text).toBe("Draft");
-    });
-
-    it("discards editing note if text is empty or whitespace", () => {
-      const { board } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "  ", 10, 20);
-
-      board.cancelEditing();
-
-      expect(board.notes).toHaveLength(0);
-    });
-
-    it("clears editingNote to null", () => {
-      const { board } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Hello", 10, 20);
-
-      board.cancelEditing();
-
-      expect(board.editingNote).toBeNull();
+    it("ends when a result is opened", () => {
+      const context = createBoard({ stored });
+      context.board.toggleSearch();
+      search(context, "match");
+      context.board.editNoteById("new match");
+      expect(context.board.isSearchOpen).toBe(false);
+      expect(context.board.editingNote.left).toBe(700);
     });
   });
 
-  // ────────────────────────────────────────────────────────────
-
-  describe("deleteEditingNote", () => {
-    it("moves note to trash via storage service", () => {
-      vi.useFakeTimers();
-      const { board, srvLocalStorage } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Delete me", 10, 20);
-
-      board.deleteEditingNote();
-      vi.advanceTimersByTime(300);
-
-      expect(srvLocalStorage.moveToTrash).toHaveBeenCalledWith(
-        board.editingNote || expect.anything(),
-      );
-      vi.useRealTimers();
-    });
-
-    it("clears editing state after 300ms animation delay", () => {
-      vi.useFakeTimers();
-      const { board } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Delete me", 10, 20);
-
-      board.deleteEditingNote();
-
-      // Before timeout: still in deleting state
-      expect(board.isDeleting).toBe(true);
-
-      vi.advanceTimersByTime(300);
-
-      expect(board.editingNote).toBeNull();
-      expect(board.isDeleting).toBe(false);
-      vi.useRealTimers();
-    });
-
-    it("calls save() after deletion", () => {
-      vi.useFakeTimers();
-      const { board, srvLocalStorage } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Delete me", 10, 20);
-
-      board.deleteEditingNote();
-      vi.advanceTimersByTime(300);
-
-      expect(srvLocalStorage.saveNotes).toHaveBeenCalled();
-      vi.useRealTimers();
-    });
+  it("only one popup is open at a time", () => {
+    const { board } = createBoard();
+    board.toggleSearch();
+    board.toggleAbout();
+    expect([board.isSearchOpen, board.isAboutOpen]).toEqual([false, true]);
+    board.toggleSearch();
+    expect([board.isSearchOpen, board.isAboutOpen]).toEqual([true, false]);
+    board.toggleAbout();
+    board.toggleAbout();
+    expect([board.isSearchOpen, board.isAboutOpen]).toEqual([false, false]);
   });
 
-  // ────────────────────────────────────────────────────────────
-
-  describe("createNote", () => {
-    it("creates a note at the next calculated position", () => {
-      const { board } = createBoard();
-
-      board.createNote("New note");
-
-      expect(board.notes).toHaveLength(1);
-      expect(board.notes[0].text).toBe("New note");
-      expect(board.notes[0].x).toBe(TEST_CONFIG.initialX);
-      expect(board.notes[0].y).toBe(TEST_CONFIG.initialY);
-    });
-
-    it("saves after creating a note", () => {
-      const { board, srvLocalStorage } = createBoard();
-
-      board.createNote("Saved note");
-
-      expect(srvLocalStorage.saveNotes).toHaveBeenCalled();
-    });
-  });
-
-  // ────────────────────────────────────────────────────────────
-
-  describe("editNote", () => {
-    it("keeps the target note in notes[] (array order stability)", () => {
-      // With the new approach, notes stay in array to preserve order
-      const { board } = createBoard();
-      const note = new MdlStickyNote("n1", "Edit me", 10, 20);
-      board.notes = [note];
-
-      board.editNote(note);
-
-      expect(board.notes).toHaveLength(1);
-      expect(board.notes[0]).toBe(note);
-    });
-
-    it("sets the note as editingNote", () => {
-      const { board } = createBoard();
-      const note = new MdlStickyNote("n1", "Edit me", 10, 20);
-      board.notes = [note];
-
-      board.editNote(note);
-
-      expect(board.editingNote).toBe(note);
-    });
-
-    it("clears previous editing state when switching to new note", () => {
-      // With the new approach, both notes are already in the array
-      const { board } = createBoard();
-      const existing = new MdlStickyNote("n1", "Existing", 10, 20);
-      const newNote = new MdlStickyNote("n2", "New edit", 30, 40);
-      board.notes = [existing, newNote];
-      board.editingNote = existing;
-
-      board.editNote(newNote);
-
-      // Both notes should remain in the array
-      expect(board.editingNote).toBe(newNote);
-      expect(board.notes.some((n) => n.id === "n1")).toBe(true);
-      expect(board.notes.some((n) => n.id === "n2")).toBe(true);
-    });
-
-    it("sets editor content to the correct note text when switching between notes", async () => {
-      // This test documents a bug fix: when clicking a note to edit while another
-      // note was being edited, the editor would incorrectly show the old note's text.
-      // The implementation now uses setTimeout for DOM timing.
-      const { board } = createBoard();
-
-      // Mock vmDom.focusEditorWithContent to capture the text
-      let capturedTextContent = null;
-      board._vmDom.focusEditorWithContent = vi.fn((text) => {
-        capturedTextContent = text;
-        return true;
-      });
-
-      // Setup: two notes exist
-      const note1 = new MdlStickyNote("n1", "First note text", 10, 20);
-      const note2 = new MdlStickyNote("n2", "Second note text", 30, 40);
-      board.notes = [note1, note2];
-
-      // Edit note1 first
-      board.editNote(note1);
-
-      // Wait for setTimeout to execute
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      expect(capturedTextContent).toBe("First note text");
-
-      // Reset capture
-      capturedTextContent = null;
-
-      // Now edit note2 (simulating clicking on a different note)
-      board.editNote(note2);
-
-      // Wait for setTimeout to execute
-      await new Promise((resolve) => setTimeout(resolve, 60));
-
-      // The editor should show note2's text, NOT note1's text
-      expect(capturedTextContent).toBe("Second note text");
-      expect(board.editingNote.text).toBe("Second note text");
-    });
-
-    it("preserves correct note reference in setTimeout when notes array is modified", async () => {
-      // This test ensures the editNote function uses this.editingNote (not the
-      // closure parameter) when setting editor content, to avoid stale references.
-      const { board } = createBoard();
-
-      let capturedTextContent = null;
-      board._vmDom.focusEditorWithContent = vi.fn((text) => {
-        capturedTextContent = text;
-        return true;
-      });
-
-      // Have an existing editing note in the array
-      const oldNote = new MdlStickyNote("old", "Old text", 0, 0);
-      const newNote = new MdlStickyNote("new", "New text", 10, 10);
-      board.notes = [oldNote, newNote];
-      board.editingNote = oldNote;
-
-      // Edit the new note
-      board.editNote(newNote);
-
-      // Wait for setTimeout to execute
-      await new Promise((resolve) => setTimeout(resolve, 60));
-
-      expect(capturedTextContent).toBe("New text");
-    });
-
-    it("handles deferred setTimeout execution correctly (stale closure regression test)", async () => {
-      // This test simulates rapid note switches to ensure the correct text appears.
-      const { board } = createBoard();
-
-      let capturedTextContent = null;
-      board._vmDom.focusEditorWithContent = vi.fn((text) => {
-        capturedTextContent = text;
-        return true;
-      });
-
-      // Setup: two notes
-      const note1 = new MdlStickyNote("n1", "Note One", 10, 20);
-      const note2 = new MdlStickyNote("n2", "Note Two", 30, 40);
-      board.notes = [note1, note2];
-
-      // Rapidly edit both notes
-      board.editNote(note1);
-      board.editNote(note2);
-
-      // Wait for all setTimeouts to execute
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      // The final state should reflect note2's text
-      expect(capturedTextContent).toBe("Note Two");
-      expect(board.editingNote).toBe(note2);
-    });
-
-    it("guards against null editingNote in deferred $nextTick", () => {
-      // If editNote is called and then editingNote is nullified before $nextTick runs,
-      // the callback should handle it gracefully.
-      const { board } = createBoard();
-
-      const deferredCallbacks = [];
-      board.$nextTick = (fn) => deferredCallbacks.push(fn);
-
-      let capturedTextContent = null;
-      board.$refs = {
-        noteEditor: {
-          set textContent(value) {
-            capturedTextContent = value;
-          },
-          get textContent() {
-            return capturedTextContent;
-          },
-          focus: vi.fn(),
-        },
-      };
-      board._vmDom.moveCursorToEnd = vi.fn();
-
-      const note = new MdlStickyNote("n1", "Test", 10, 20);
-      board.notes = [note];
-
-      // Edit a note (queues $nextTick)
-      board.editNote(note);
-
-      // Cancel editing before $nextTick runs
-      board.editingNote = null;
-
-      // Execute deferred callback - should not throw or set content
-      expect(() => deferredCallbacks.forEach((fn) => fn())).not.toThrow();
-      expect(capturedTextContent).toBeNull();
-    });
-  });
-
-  // ────────────────────────────────────────────────────────────
-
-  describe("editNoteById", () => {
-    it("finds note by ID and calls editNote", () => {
-      const { board } = createBoard();
-      const note1 = new MdlStickyNote("n1", "First", 10, 20);
-      const note2 = new MdlStickyNote("n2", "Second", 30, 40);
-      board.notes = [note1, note2];
-
-      const editNoteSpy = vi
-        .spyOn(board, "editNote")
-        .mockImplementation(() => {});
-
-      board.editNoteById("n2");
-
-      expect(editNoteSpy).toHaveBeenCalledWith(note2);
-      editNoteSpy.mockRestore();
-    });
-
-    it("does nothing if note ID is not found", () => {
-      const { board } = createBoard();
-      board.notes = [new MdlStickyNote("n1", "Test", 10, 20)];
-
-      const editNoteSpy = vi
-        .spyOn(board, "editNote")
-        .mockImplementation(() => {});
-
-      board.editNoteById("nonexistent");
-
-      expect(editNoteSpy).not.toHaveBeenCalled();
-      editNoteSpy.mockRestore();
-    });
-
-    it("prevents stale object references from Alpine x-for (regression test)", async () => {
-      // This test documents the fix for stale closure references in Alpine's x-for.
-      // When clicking a note, Alpine may pass a stale object reference if the array
-      // was mutated (e.g., by blur->confirmEditing). Using ID lookup ensures we
-      // always get the current note object from the array.
-      const { board } = createBoard();
-
-      let capturedTextContent = null;
-      board._vmDom.focusEditorWithContent = vi.fn((text) => {
-        capturedTextContent = text;
-        return true;
-      });
-
-      // Setup notes
-      const note1 = new MdlStickyNote("n1", "First", 10, 20);
-      const note2 = new MdlStickyNote("n2", "Second", 30, 40);
-      board.notes = [note1, note2];
-
-      // Simulate: user clicks note1, then note2
-      // Using editNoteById (as the HTML template now does) ensures correct lookup
-      board.editNoteById("n1");
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      expect(capturedTextContent).toBe("First");
-
-      board.editNoteById("n2");
-      await new Promise((resolve) => setTimeout(resolve, 60));
-      expect(capturedTextContent).toBe("Second");
-    });
-  });
-
-  // ────────────────────────────────────────────────────────────
-
-  describe("createNewNote", () => {
-    it("starts editing an empty note", () => {
-      const { board } = createBoard();
-      // Mock startEditing
-      const spy = vi.spyOn(board, "startEditing").mockImplementation(() => {});
-
-      board.createNewNote();
-
-      expect(spy).toHaveBeenCalledWith("");
-      spy.mockRestore();
-    });
-
-    it("does nothing if already editing", () => {
-      const { board } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Draft", 0, 0);
-      const spy = vi.spyOn(board, "startEditing");
-
-      board.createNewNote();
-
-      expect(spy).not.toHaveBeenCalled();
-      spy.mockRestore();
-    });
-  });
-
-  // ────────────────────────────────────────────────────────────
-
-  describe("updateEditingText", () => {
-    it("updates the editing note text", () => {
-      const { board } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Old", 0, 0);
-
-      board.updateEditingText("New text");
-
-      expect(board.editingNote.text).toBe("New text");
-    });
-
-    it("no-ops when editingNote is null", () => {
-      const { board } = createBoard();
-      board.editingNote = null;
-
-      // Should not throw
-      expect(() => board.updateEditingText("text")).not.toThrow();
-    });
-  });
-
-  // ────────────────────────────────────────────────────────────
-  // Event Handlers
-  // ────────────────────────────────────────────────────────────
+  // ─── Keyboard, paste, mobile input ───────────────────────────
 
   describe("onKeyDown", () => {
-    function makeEvent(overrides = {}) {
-      return {
-        key: "a",
-        ctrlKey: false,
-        metaKey: false,
-        altKey: false,
-        preventDefault: vi.fn(),
-        ...overrides,
-      };
-    }
-
-    it("ignores input when search popup is open", () => {
+    it("spawns a note for a printable character", () => {
       const { board } = createBoard();
-      board.isSearchOpen = true;
-      const spy = vi.spyOn(board, "startEditing");
-
-      board.onKeyDown(makeEvent({ key: "a" }));
-
-      expect(spy).not.toHaveBeenCalled();
-      spy.mockRestore();
-    });
-
-    it("ignores input when about popup is open", () => {
-      const { board } = createBoard();
-      board.isAboutOpen = true;
-      const spy = vi.spyOn(board, "startEditing");
-
-      board.onKeyDown(makeEvent({ key: "a" }));
-
-      expect(spy).not.toHaveBeenCalled();
-      spy.mockRestore();
-    });
-
-    it("ignores modifier key combos (Ctrl)", () => {
-      const { board } = createBoard();
-      const spy = vi.spyOn(board, "startEditing");
-
-      board.onKeyDown(makeEvent({ key: "a", ctrlKey: true }));
-
-      expect(spy).not.toHaveBeenCalled();
-      spy.mockRestore();
-    });
-
-    it("ignores modifier key combos (Meta)", () => {
-      const { board } = createBoard();
-      const spy = vi.spyOn(board, "startEditing");
-
-      board.onKeyDown(makeEvent({ key: "a", metaKey: true }));
-
-      expect(spy).not.toHaveBeenCalled();
-      spy.mockRestore();
-    });
-
-    it("ignores modifier key combos (Alt)", () => {
-      const { board } = createBoard();
-      const spy = vi.spyOn(board, "startEditing");
-
-      board.onKeyDown(makeEvent({ key: "a", altKey: true }));
-
-      expect(spy).not.toHaveBeenCalled();
-      spy.mockRestore();
-    });
-
-    it("ignores special keys (Escape, Tab, Shift, etc.)", () => {
-      const { board } = createBoard();
-      const spy = vi.spyOn(board, "startEditing");
-
-      const specialKeys = [
-        "Escape",
-        "Tab",
-        "Shift",
-        "Control",
-        "Alt",
-        "Meta",
-        "CapsLock",
-      ];
-      for (const key of specialKeys) {
-        board.onKeyDown(makeEvent({ key }));
-      }
-
-      expect(spy).not.toHaveBeenCalled();
-      spy.mockRestore();
-    });
-
-    it("ignores input when already editing", () => {
-      const { board } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Draft", 0, 0);
-      const spy = vi.spyOn(board, "startEditing");
-
-      board.onKeyDown(makeEvent({ key: "b" }));
-
-      expect(spy).not.toHaveBeenCalled();
-      spy.mockRestore();
-    });
-
-    it("starts editing on a single printable character", () => {
-      const { board } = createBoard();
-      const spy = vi.spyOn(board, "startEditing").mockImplementation(() => {});
-      const event = makeEvent({ key: "x" });
-
+      const event = key("a");
       board.onKeyDown(event);
-
-      expect(spy).toHaveBeenCalledWith("x");
+      expect(board.editingNote.text).toBe("a");
       expect(event.preventDefault).toHaveBeenCalled();
-      spy.mockRestore();
     });
 
-    it('does not start editing for multi-character keys like "Enter"', () => {
+    it.each([
+      ["Ctrl", key("a", { ctrlKey: true })],
+      ["Meta", key("a", { metaKey: true })],
+      ["Alt", key("a", { altKey: true })],
+      ["composition", key("a", { isComposing: true })],
+      ["Tab", key("Tab")],
+      ["Shift", key("Shift")],
+      ["Enter", key("Enter")],
+      ["Escape", key("Escape")],
+    ])("ignores %s", (_, event) => {
       const { board } = createBoard();
-      const spy = vi.spyOn(board, "startEditing");
+      board.onKeyDown(event);
+      expect(board.editingNote).toBeNull();
+      expect(event.preventDefault).not.toHaveBeenCalled();
+    });
 
-      board.onKeyDown(makeEvent({ key: "Enter" }));
+    it("accepts AltGr characters, which report as Ctrl+Alt", () => {
+      const { board } = createBoard();
+      board.onKeyDown(
+        key("@", {
+          ctrlKey: true,
+          altKey: true,
+          getModifierState: (name) => name === "AltGraph",
+        }),
+      );
+      expect(board.editingNote.text).toBe("@");
+    });
 
-      expect(spy).not.toHaveBeenCalled();
-      spy.mockRestore();
+    it("appends keys until the editor has focus", () => {
+      const { board, vmDom } = createBoard();
+      for (const name of ["a", "b", "Enter", "c"]) board.onKeyDown(key(name));
+      expect(board.editingNote.text).toBe("ab\nc");
+      expect(board.stickyNotes).toHaveLength(1);
+
+      vmDom.isEditorFocused.mockReturnValue(true);
+      board.onKeyDown(key("d"));
+      expect(board.editingNote.text).toBe("ab\nc");
+    });
+
+    it("leaves Space and Enter to focused buttons", () => {
+      const { board, vmDom } = createBoard();
+      vmDom.isButton.mockReturnValue(true);
+      board.onKeyDown(key(" "));
+      expect(board.editingNote).toBeNull();
+      board.onKeyDown(key("a"));
+      expect(board.editingNote.text).toBe("a");
+    });
+
+    it.each(["toggleSearch", "toggleAbout"])(
+      "after %s, ignores typing and closes on Escape",
+      (method) => {
+        const { board } = createBoard();
+        board[method]();
+        board.onKeyDown(key("a"));
+        expect(board.editingNote).toBeNull();
+        board.onKeyDown(key("Escape"));
+        expect(board.isSearchOpen || board.isAboutOpen).toBe(false);
+      },
+    );
+  });
+
+  describe("onInput (mobile keyboard)", () => {
+    it("spawns a note and appends further input", () => {
+      const { board } = createBoard();
+      const target = { value: "He" };
+      board.onInput({ target });
+      expect(target.value).toBe("");
+      target.value = "llo";
+      board.onInput({ target });
+      expect(board.editingNote.text).toBe("Hello");
     });
   });
 
-  // ────────────────────────────────────────────────────────────
+  describe("onPaste", () => {
+    const paste = (text) => ({
+      clipboardData: { getData: () => text },
+      preventDefault: vi.fn(),
+    });
 
-  describe("onEditingKeyDown", () => {
-    function makeEvent(overrides = {}) {
-      return {
-        key: "a",
-        ctrlKey: false,
-        metaKey: false,
-        preventDefault: vi.fn(),
-        ...overrides,
-      };
-    }
+    it("creates, saves and reveals a trimmed note with plain newlines", () => {
+      const { board, srv, vmDom } = createBoard();
+      board.onPaste(paste("  a\r\nb\n "));
+      expect(board.stickyNotes[0].text).toBe("a\nb");
+      expect(srv.saveNotes).toHaveBeenCalled();
+      expect(vmDom.revealNote).toHaveBeenCalledWith("new-1");
+    });
 
-    it("Ctrl+Enter confirms editing", () => {
+    it("ignores empty clipboards, open popups and running edits", () => {
       const { board } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Text", 0, 0);
-      const event = makeEvent({ key: "Enter", ctrlKey: true });
+      board.onPaste(paste("  "));
+      board.onPaste({ clipboardData: null });
+      board.toggleSearch();
+      board.onPaste(paste("a"));
+      board.toggleAbout();
+      board.onPaste(paste("a"));
+      board.closePopups();
+      expect(board.stickyNotes).toHaveLength(0);
+      board.startEditing("x");
+      board.onPaste(paste("a"));
+      expect(board.stickyNotes).toHaveLength(1);
+    });
+  });
 
-      board.onEditingKeyDown(event);
+  // ─── Editing ─────────────────────────────────────────────────
 
-      expect(event.preventDefault).toHaveBeenCalled();
+  describe("editing", () => {
+    it("createNewNote starts one empty note, not several", () => {
+      const { board, vmDom } = createBoard();
+      board.createNewNote();
+      board.createNewNote();
+      expect(board.stickyNotes).toHaveLength(1);
+      vi.runAllTimers();
+      expect(vmDom.focusEditor).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not change the order of notes", () => {
+      const { board } = createBoard({ stored: [data("a"), data("b"), data("c")] });
+      const before = shownAt(board);
+      for (const id of ["b", "a", "c"]) board.editNoteById(id);
+      board.confirmEditing();
+      expect(ids(board)).toEqual(["a", "b", "c"]);
+      expect(shownAt(board)).toEqual(before);
+    });
+
+    it("hides the edited note, its card is shown instead", () => {
+      const { board } = createBoard({ stored: [data("a")] });
+      board.editNoteById("a");
+      expect(board.isNoteVisible(board.stickyNotes[0])).toBe(false);
+      expect(board.editorPosition).toEqual({ left: "240px", top: "24px" });
+      expect(board.menuPosition).toEqual({ left: "240px", top: "214px" });
+      board.confirmEditing();
+      expect(board.editorPosition).toEqual({});
+      expect(board.menuPosition).toEqual({});
+    });
+
+    it("ignores unknown and deleted notes", () => {
+      const { board } = createBoard({ stored: [data("a")] });
+      board.stickyNotes[0].model.deleted = true;
+      board.editNoteById("a");
+      board.editNoteById("x");
       expect(board.editingNote).toBeNull();
     });
 
-    it("Cmd+Enter (Meta) confirms editing", () => {
-      const { board } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Text", 0, 0);
-      const event = makeEvent({ key: "Enter", metaKey: true });
+    it("saves when switching to another note and drops an empty one", () => {
+      const { board, srv } = createBoard({ stored: [data("a")] });
+      board.createNewNote();
+      board.editNoteById("a");
+      expect(srv.saveNotes).toHaveBeenCalled();
+      expect(ids(board)).toEqual(["a"]);
+      expect(board.editingNote.id).toBe("a");
+    });
 
-      board.onEditingKeyDown(event);
-
-      expect(event.preventDefault).toHaveBeenCalled();
+    it("Ctrl+Enter and Cmd+Enter confirm, Enter does not", () => {
+      const { board, srv } = createBoard();
+      board.startEditing("a");
+      board.onEditingKeyDown(key("Enter"));
+      expect(board.editingNote).not.toBeNull();
+      board.onEditingKeyDown(key("Enter", { ctrlKey: true }));
+      expect(board.editingNote).toBeNull();
+      expect(srv.saveNotes).toHaveBeenCalled();
+      board.startEditing("b");
+      board.onEditingKeyDown(key("Enter", { metaKey: true }));
       expect(board.editingNote).toBeNull();
     });
 
-    it("Escape cancels editing", () => {
+    it("confirming an emptied note deletes it, with its old text in the trash", () => {
+      const { board, srv } = createBoard({ stored: [data("a", "old text")] });
+      board.editNoteById("a");
+      board.updateEditingText(" ");
+      board.confirmEditing();
+      expect(board.visibleNotes).toHaveLength(0);
+      expect(srv.moveToTrash.mock.calls[0][0].text).toBe("old text");
+    });
+
+    it("Escape restores the previous text of an existing note", () => {
+      const { board } = createBoard({ stored: [data("a", "old")] });
+      board.editNoteById("a");
+      board.updateEditingText("new");
+      board.onKeyDown(key("Escape"));
+      expect(board.editingNote).toBeNull();
+      expect(board.stickyNotes[0].text).toBe("old");
+    });
+
+    it("Escape discards a new note", () => {
+      const { board, srv } = createBoard();
+      board.startEditing("draft");
+      board.onKeyDown(key("Escape"));
+      expect(board.visibleNotes).toHaveLength(0);
+      expect(srv.moveToTrash.mock.calls[0][0].text).toBe("draft");
+    });
+
+    it("confirms on blur, except right after the start", () => {
       const { board } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Text", 0, 0);
-      const event = makeEvent({ key: "Escape" });
-
-      board.onEditingKeyDown(event);
-
-      expect(event.preventDefault).toHaveBeenCalled();
+      board.startEditing("a");
+      board.onEditorBlur();
+      expect(board.editingNote).not.toBeNull();
+      vi.advanceTimersByTime(250);
+      board.onEditorBlur();
       expect(board.editingNote).toBeNull();
     });
 
-    it("allows other keys to pass through", () => {
+    it("updateEditingText, confirm and cancel do nothing without a note", () => {
+      const { board, srv } = createBoard();
+      board.updateEditingText("a");
+      board.confirmEditing();
+      board.cancelEditing();
+      expect(srv.saveNotes).not.toHaveBeenCalled();
+    });
+
+    it("shows the hint only on an empty board", () => {
       const { board } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Text", 0, 0);
-      const event = makeEvent({ key: "a" });
+      expect(board.isHintVisible).toBe(true);
+      board.startEditing("a");
+      expect(board.isHintVisible).toBe(false);
+      board.confirmEditing();
+      expect(board.isHintVisible).toBe(false);
+    });
+  });
 
-      board.onEditingKeyDown(event);
+  describe("onWhiteBoardClick", () => {
+    it("confirms editing and closes the search on the background", () => {
+      const { board } = createBoard();
+      board.startEditing("a");
+      board.onWhiteBoardClick({});
+      expect(board.editingNote).toBeNull();
+      board.toggleSearch();
+      board.onWhiteBoardClick({});
+      expect(board.isSearchOpen).toBe(false);
+    });
 
-      expect(event.preventDefault).not.toHaveBeenCalled();
-      // editingNote should still be set
+    it.each([
+      "isOnStickyNote",
+      "isOnFab",
+      "isOnPopup",
+      "isOnEmptyStateContainer",
+      "isOnSelectedNoteMenu",
+    ])("does nothing for %s", (flag) => {
+      const { board, vmDom } = createBoard();
+      vmDom.analyzeClickTarget.mockReturnValue({ ...NOWHERE, [flag]: true });
+      board.startEditing("a");
+      board.onWhiteBoardClick({});
       expect(board.editingNote).not.toBeNull();
     });
   });
 
-  // ────────────────────────────────────────────────────────────
+  // ─── Deleting ────────────────────────────────────────────────
 
-  describe("onPaste", () => {
-    function makePasteEvent(text) {
-      return {
-        clipboardData: { getData: vi.fn(() => text) },
-        preventDefault: vi.fn(),
-      };
-    }
+  describe("deleteEditingNote", () => {
+    const start = () => {
+      const context = createBoard({ stored: [data("a"), data("b")] });
+      context.board.editNoteById("a");
+      context.board.deleteEditingNote();
+      return context;
+    };
 
-    it("creates a new note from clipboard text", () => {
-      const { board } = createBoard();
-      const event = makePasteEvent("Pasted content");
+    it("deletes at once and keeps the card for the animation", () => {
+      const { board, srv } = start();
+      expect(srv.moveToTrash.mock.calls[0][0].id).toBe("a");
+      expect(srv.saveNotes).toHaveBeenCalled();
+      expect(board.isDeleting).toBe(true);
+      expect(board.editingNote.id).toBe("a");
 
-      board.onPaste(event);
-
-      expect(board.notes).toHaveLength(1);
-      expect(board.notes[0].text).toBe("Pasted content");
-      expect(event.preventDefault).toHaveBeenCalled();
+      vi.advanceTimersByTime(300);
+      expect(board.isDeleting).toBe(false);
+      expect(board.editingNote).toBeNull();
+      expect(ids(board)).toEqual(["b"]);
+      expect(shownAt(board)).toEqual([[240, 24]]);
     });
 
-    it("trims whitespace from pasted text", () => {
-      const { board } = createBoard();
-      const event = makePasteEvent("  hello  ");
-
-      board.onPaste(event);
-
-      expect(board.notes[0].text).toBe("hello");
+    it("never deletes a note that is opened during the animation", () => {
+      const { board, srv } = start();
+      board.editNoteById("b");
+      vi.advanceTimersByTime(1000);
+      expect(board.editingNote.id).toBe("b");
+      expect(ids(board)).toEqual(["b"]);
+      expect(srv.moveToTrash).toHaveBeenCalledTimes(1);
     });
 
-    it("ignores paste when search popup is open", () => {
-      const { board } = createBoard();
-      board.isSearchOpen = true;
-
-      board.onPaste(makePasteEvent("text"));
-
-      expect(board.notes).toHaveLength(0);
-    });
-
-    it("ignores paste when about popup is open", () => {
-      const { board } = createBoard();
-      board.isAboutOpen = true;
-
-      board.onPaste(makePasteEvent("text"));
-
-      expect(board.notes).toHaveLength(0);
-    });
-
-    it("ignores paste when already editing", () => {
-      const { board } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Draft", 0, 0);
-
-      board.onPaste(makePasteEvent("text"));
-
-      expect(board.notes).toHaveLength(0);
-    });
-
-    it("ignores paste with empty text", () => {
-      const { board } = createBoard();
-
-      board.onPaste(makePasteEvent("   "));
-
-      expect(board.notes).toHaveLength(0);
-    });
-
-    it("ignores paste with null clipboard data", () => {
-      const { board } = createBoard();
-      const event = { clipboardData: null, preventDefault: vi.fn() };
-
-      // Should not throw
-      expect(() => board.onPaste(event)).not.toThrow();
-      expect(board.notes).toHaveLength(0);
+    it("survives blur, clicks and typing during the animation", () => {
+      const { board } = start();
+      board.onEditorBlur();
+      board.onWhiteBoardClick({});
+      board.onKeyDown(key("x"));
+      vi.advanceTimersByTime(1000);
+      expect(board.isDeleting).toBe(false);
+      expect(board.editingNote.text).toBe("x");
+      expect(board.visibleNotes.map((n) => n.text)).toEqual(["b", "x"]);
     });
   });
 
-  // ────────────────────────────────────────────────────────────
-  // Popup Toggles
-  // ────────────────────────────────────────────────────────────
+  // ─── Moving ──────────────────────────────────────────────────
 
-  describe("toggleSearch", () => {
-    it("opens search and closes about", () => {
-      const { board } = createBoard();
-      board.isSearchOpen = false;
-      board.isAboutOpen = true;
+  describe("moving", () => {
+    const start = (stored = [data("a"), data("b")]) => {
+      const context = createBoard({ stored });
+      context.board.editNoteById("a");
+      context.board.onDragStart(pointer(400, 240));
+      return context;
+    };
 
-      board.toggleSearch();
+    it("moves the note with the pointer and saves on release", () => {
+      const { board, srv, vmDom } = start();
+      expect(vmDom.capturePointer).toHaveBeenCalled();
+      expect(board.dragIcon).toBe("touch_app");
 
-      expect(board.isSearchOpen).toBe(true);
-      expect(board.isAboutOpen).toBe(false);
+      board.onDragMove(pointer(450, 340));
+      expect(board.isDragging).toBe(true);
+      expect(shownAt(board)[0]).toEqual([290, 124]);
+
+      board.onDragEnd(pointer(450, 340));
+      expect(board.isDragging).toBe(false);
+      expect(board.dragIcon).toBe("pan_tool");
+      expect(srv.saveNotes).toHaveBeenCalledTimes(1);
+      expect(storedAt(board)).toEqual([
+        [290, 124],
+        [440, 24],
+      ]);
     });
 
-    it("closes search when already open", () => {
-      const { board } = createBoard();
-      board.isSearchOpen = true;
-
-      board.toggleSearch();
-
-      expect(board.isSearchOpen).toBe(false);
-    });
-  });
-
-  describe("toggleAbout", () => {
-    it("opens about and closes search", () => {
-      const { board } = createBoard();
-      board.isAboutOpen = false;
-      board.isSearchOpen = true;
-
-      board.toggleAbout();
-
-      expect(board.isAboutOpen).toBe(true);
-      expect(board.isSearchOpen).toBe(false);
+    it("puts the moved note on top", () => {
+      const { board } = start([data("a"), data("b", "b", { z: 5 })]);
+      board.onDragMove(pointer(450, 340));
+      board.onDragEnd(pointer(450, 340));
+      expect(board.stickyNotes[0].model.z).toBe(6);
+      expect(board.getNotePosition(board.stickyNotes[0])).toEqual({
+        left: "290px",
+        top: "124px",
+        "--note-z": 6,
+      });
     });
 
-    it("closes about when already open", () => {
-      const { board } = createBoard();
-      board.isAboutOpen = true;
-
-      board.toggleAbout();
-
-      expect(board.isAboutOpen).toBe(false);
-    });
-  });
-
-  describe("closePopups", () => {
-    it("closes both popups", () => {
-      const { board } = createBoard();
-      board.isSearchOpen = true;
-      board.isAboutOpen = true;
-
-      board.closePopups();
-
-      expect(board.isSearchOpen).toBe(false);
-      expect(board.isAboutOpen).toBe(false);
-    });
-  });
-
-  // ────────────────────────────────────────────────────────────
-
-  describe("onWhiteBoardClick", () => {
-    it("confirms editing when clicking directly on whiteboard", () => {
-      const { board } = createBoard();
-      const note = new MdlStickyNote("n1", "Test", 10, 20);
-      board.notes = [note];
-      board.editingNote = note;
-      const confirmSpy = vi
-        .spyOn(board, "confirmEditing")
-        .mockImplementation(() => {});
-
-      // Simulate clicking on the whiteboard background (closest returns null for all)
-      const mockEvent = {
-        target: {
-          closest: () => null,
-        },
-      };
-
-      board.onWhiteBoardClick(mockEvent);
-
-      expect(confirmSpy).toHaveBeenCalled();
-      confirmSpy.mockRestore();
+    it("keeps the note on the board", () => {
+      const { board } = start();
+      board.onDragMove(pointer(-500, -500));
+      expect(shownAt(board)[0]).toEqual([0, 0]);
+      board.onDragMove(pointer(5000, 5000));
+      expect(shownAt(board)[0]).toEqual([824, 4784]);
     });
 
-    it("does nothing when clicking on a sticky note", () => {
-      const { board } = createBoard();
-      const note = new MdlStickyNote("n1", "Test", 10, 20);
-      board.notes = [note];
-      board.editingNote = note;
-      const confirmSpy = vi
-        .spyOn(board, "confirmEditing")
-        .mockImplementation(() => {});
+    it("ignores clicks, other pointers and other buttons", () => {
+      const { board, srv } = start();
+      board.onDragMove(pointer(401, 241));
+      board.onDragMove(pointer(600, 600, { pointerId: 2 }));
+      board.onDragEnd(pointer(600, 600, { pointerId: 2 }));
+      expect(board.isDragging).toBe(false);
+      board.onDragEnd(pointer(401, 241));
+      expect(srv.saveNotes).not.toHaveBeenCalled();
+      expect(board.stickyNotes[1].model.placed).toBe(false);
 
-      // Mock analyzeClickTarget on the board's internal vmDom reference
-      board._vmDom.analyzeClickTarget = vi.fn(() => ({
-        isOnStickyNote: true,
-        isOnEditingStickyNote: false,
-        isOnFab: false,
-        isOnPopup: false,
-        isOnEmptyStateContainer: false,
-        isOnSelectedNoteMenu: false,
-        stickyNoteElement: {},
-      }));
-
-      const mockEvent = { target: {} };
-
-      board.onWhiteBoardClick(mockEvent);
-
-      expect(confirmSpy).not.toHaveBeenCalled();
-      confirmSpy.mockRestore();
+      board.onDragStart(pointer(400, 240, { button: 2 }));
+      board.onDragMove(pointer(600, 600));
+      expect(board.isDragging).toBe(false);
     });
 
-    it("does nothing when not editing", () => {
-      const { board } = createBoard();
-      board.editingNote = null;
-      const confirmSpy = vi
-        .spyOn(board, "confirmEditing")
-        .mockImplementation(() => {});
+    it("does not end editing on blur, but on Escape", () => {
+      const { board } = start();
+      board.onDragMove(pointer(450, 340));
+      vi.advanceTimersByTime(1000);
+      board.onEditorBlur();
+      expect(board.editingNote).not.toBeNull();
 
-      const mockEvent = {
-        target: { closest: () => null },
-      };
-
-      board.onWhiteBoardClick(mockEvent);
-
-      expect(confirmSpy).not.toHaveBeenCalled();
-      confirmSpy.mockRestore();
+      board.onKeyDown(key("Escape"));
+      expect(board.isDragging).toBe(false);
+      board.onDragMove(pointer(500, 500));
+      expect(shownAt(board)[0]).toEqual([290, 124]);
     });
   });
 
-  // ────────────────────────────────────────────────────────────
-  // getMenuPosition
-  // ────────────────────────────────────────────────────────────
-
-  describe("getMenuPosition", () => {
-    it("returns display:none when not editing", () => {
-      const { board } = createBoard();
-      board.editingNote = null;
-
-      expect(board.getMenuPosition()).toBe("display: none;");
-    });
-
-    it("returns correct CSS positioning when editing", () => {
-      const { board } = createBoard();
-      board.editingNote = new MdlStickyNote("n1", "Hi", 100, 200);
-
-      const pos = board.getMenuPosition();
-
-      expect(pos).toContain("left: 100px");
-      expect(pos).toContain("top: 390px"); // 200 + 190
-    });
-  });
-
-  // ────────────────────────────────────────────────────────────
-  // Icon Animation
-  // ────────────────────────────────────────────────────────────
+  // ─── Icon animation ──────────────────────────────────────────
 
   describe("icon animation", () => {
-    it("stopIconAnimation resets icons to defaults", () => {
-      const { board } = createBoard();
-      board.deleteIcon = "delete_forever";
-      board.dragIcon = "touch_app";
-      board.iconOpacity = 0;
-
-      board.stopIconAnimation();
-
+    it("alternates icons for a while when a note is opened", () => {
+      const { board } = createBoard({ stored: [data("a")] });
+      board.editNoteById("a");
+      vi.advanceTimersByTime(1400);
+      expect(board.deleteIcon).toBe("delete_forever");
+      expect(board.dragIcon).toBe("touch_app");
+      vi.advanceTimersByTime(10000);
       expect(board.deleteIcon).toBe("delete");
-      expect(board.dragIcon).toBe("pan_tool");
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it("does not swap icons after it was stopped halfway", () => {
+      const { board } = createBoard({ stored: [data("a")] });
+      board.editNoteById("a");
+      vi.advanceTimersByTime(1250); // faded out, swap pending
+      board.stopIconAnimation();
+      vi.advanceTimersByTime(1000);
+      expect(board.deleteIcon).toBe("delete");
       expect(board.iconOpacity).toBe(1);
     });
 
-    it("onDeleteEnter sets delete_forever icon", () => {
+    it("shows the delete icon state on hover", () => {
       const { board } = createBoard();
-
       board.onDeleteEnter();
-
       expect(board.deleteIcon).toBe("delete_forever");
-    });
-
-    it("onDeleteLeave resets delete icon", () => {
-      const { board } = createBoard();
-      board.deleteIcon = "delete_forever";
-
       board.onDeleteLeave();
-
       expect(board.deleteIcon).toBe("delete");
-    });
-
-    it("onDragStart sets touch_app icon", () => {
-      const { board } = createBoard();
-
-      board.onDragStart();
-
-      expect(board.dragIcon).toBe("touch_app");
-    });
-
-    it("onDragEnd resets drag icon", () => {
-      const { board } = createBoard();
-      board.dragIcon = "touch_app";
-
-      board.onDragEnd();
-
-      expect(board.dragIcon).toBe("pan_tool");
-    });
-  });
-
-  // ────────────────────────────────────────────────────────────
-  // Config injection (replaced static constants)
-  // ────────────────────────────────────────────────────────────
-
-  describe("config injection", () => {
-    it("uses injected config values for layout calculations", () => {
-      const customConfig = {
-        noteWidth: 200,
-        noteHeight: 200,
-        noteGap: 30,
-        initialX: 300,
-        initialY: 50,
-      };
-      const { board } = createBoard({ config: customConfig });
-
-      const pos = board.getNextNotePosition();
-
-      expect(pos.x).toBe(customConfig.initialX);
-      expect(pos.y).toBe(customConfig.initialY);
-    });
-  });
-
-  // ────────────────────────────────────────────────────────────
-  // Regression Tests: Array Order Stability (Alpine.js x-for)
-  // See docs/CODING-GUIDELINES.md for explanation
-  // ────────────────────────────────────────────────────────────
-
-  describe("array order stability (regression tests)", () => {
-    it("notes array order unchanged after editing existing note", () => {
-      // REGRESSION: Previously, editNote() removed the note from array and
-      // confirmEditing() pushed it back to the end, changing array order.
-      // This caused Alpine's x-for to confuse DOM elements.
-      const { board } = createBoard();
-
-      const note1 = new MdlStickyNote("n1", "First", 100, 20);
-      const note2 = new MdlStickyNote("n2", "Second", 200, 20);
-      const note3 = new MdlStickyNote("n3", "Third", 300, 20);
-      board.notes = [note1, note2, note3];
-
-      // Edit the middle note
-      board.editNote(note2);
-
-      // Array order should be unchanged
-      expect(board.notes.map((n) => n.id)).toEqual(["n1", "n2", "n3"]);
-
-      // Confirm editing
-      board.confirmEditing();
-
-      // Array order should still be unchanged
-      expect(board.notes.map((n) => n.id)).toEqual(["n1", "n2", "n3"]);
-    });
-
-    it("notes array order unchanged after editing multiple notes in sequence", () => {
-      // REGRESSION: Editing note1, then note2, then note3 should not reorder
-      const { board } = createBoard();
-
-      const note1 = new MdlStickyNote("n1", "First", 100, 20);
-      const note2 = new MdlStickyNote("n2", "Second", 200, 20);
-      const note3 = new MdlStickyNote("n3", "Third", 300, 20);
-      board.notes = [note1, note2, note3];
-
-      // Edit note1, then switch to note2, then switch to note3
-      board.editNote(note1);
-      expect(board.notes.map((n) => n.id)).toEqual(["n1", "n2", "n3"]);
-
-      board.editNote(note2);
-      expect(board.notes.map((n) => n.id)).toEqual(["n1", "n2", "n3"]);
-
-      board.editNote(note3);
-      expect(board.notes.map((n) => n.id)).toEqual(["n1", "n2", "n3"]);
-
-      board.confirmEditing();
-      expect(board.notes.map((n) => n.id)).toEqual(["n1", "n2", "n3"]);
-    });
-
-    it("note positions unchanged after edit cycle", () => {
-      // REGRESSION: Note x/y positions should not swap between notes
-      const { board } = createBoard();
-
-      const note1 = new MdlStickyNote("n1", "First", 100, 20);
-      const note2 = new MdlStickyNote("n2", "Second", 200, 20);
-      board.notes = [note1, note2];
-
-      // Record original positions
-      const originalPositions = board.notes.map((n) => ({
-        id: n.id,
-        x: n.x,
-        y: n.y,
-      }));
-
-      // Edit and confirm note1
-      board.editNote(note1);
-      board.confirmEditing();
-
-      // Edit and confirm note2
-      board.editNote(note2);
-      board.confirmEditing();
-
-      // Positions should be unchanged
-      const finalPositions = board.notes.map((n) => ({
-        id: n.id,
-        x: n.x,
-        y: n.y,
-      }));
-      expect(finalPositions).toEqual(originalPositions);
-    });
-
-    it("editingNote stays in notes array during editing", () => {
-      // CRITICAL: Note must stay in array during editing to preserve order
-      const { board } = createBoard();
-
-      const note1 = new MdlStickyNote("n1", "First", 100, 20);
-      const note2 = new MdlStickyNote("n2", "Second", 200, 20);
-      board.notes = [note1, note2];
-
-      board.editNote(note1);
-
-      // Note1 should still be in the array
-      expect(board.notes.find((n) => n.id === "n1")).toBeDefined();
-      expect(board.notes.length).toBe(2);
-    });
-
-    it("new notes added via startEditing are immediately in array", () => {
-      // New notes must be added to array immediately, not on confirm,
-      // to maintain stable array order
-      const { board } = createBoard();
-      board.notes = [];
-
-      board.startEditing("Hello");
-
-      // New note should be in array immediately
-      expect(board.notes.length).toBe(1);
-      expect(board.editingNote).toBe(board.notes[0]);
-    });
-
-    it("cancelling new empty note soft-deletes it (stays in array with deleted flag)", () => {
-      const { board } = createBoard();
-      board.notes = [];
-
-      board.startEditing("");
-      expect(board.notes.length).toBe(1);
-
-      board.cancelEditing();
-
-      // Soft-delete: note stays in array but is marked deleted
-      expect(board.notes.length).toBe(1);
-      expect(board.notes[0].deleted).toBe(true);
-      // visibleNotes should be empty
-      expect(board.visibleNotes.length).toBe(0);
-    });
-
-    it("cancelling existing note with content keeps it in array", () => {
-      const { board } = createBoard();
-
-      const note1 = new MdlStickyNote("n1", "Has content", 100, 20);
-      board.notes = [note1];
-
-      board.editNote(note1);
-      board.cancelEditing();
-
-      // Note should still be in array
-      expect(board.notes.length).toBe(1);
-      expect(board.notes[0].id).toBe("n1");
     });
   });
 });

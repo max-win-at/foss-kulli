@@ -42,14 +42,18 @@ The application follows an **MVVM (Model-View-ViewModel)** pattern with dependen
 │   └── styles.css          # Custom styles + CSS variables
 ├── js/
 │   ├── app.js              # Entry point & IoC container
-│   ├── pwa-register.js     # PWA service worker registration
+│   ├── models/
+│   │   └── mdl-sticky-note.js     # Persisted note data
 │   ├── services/
 │   │   └── srv-local-storage.js   # Persistence layer
 │   └── viewmodels/
 │       ├── vm-dom.js              # Screen size & layout state
-│       ├── vm-sticky-note.js      # Note model/entity
+│       ├── vm-pwa.js              # Service worker, install prompt, network status
+│       ├── vm-sticky-note.js      # A note on the board
 │       └── vm-white-board.js      # Main board logic & state
 ├── icons/                  # PWA icons (SVG sources + generated PNGs)
+├── screenshots/            # Screenshots for the install dialog
+├── tests/                  # Unit tests + integration tests with real Alpine.js
 └── docs/
     └── PWA-DEPLOYMENT.md   # Deployment guide for web & app stores
 ```
@@ -57,17 +61,26 @@ The application follows an **MVVM (Model-View-ViewModel)** pattern with dependen
 ### Component Overview
 
 - **app.js** - Bootstraps the application, creates service instances, and registers Alpine.js components
-- **VmWhiteBoard** - Main viewmodel managing notes array, editing state, search, and keyboard/paste handlers
-- **VmStickyNote** - Individual note entity with id, text, position (x, y), and timestamp
+- **VmWhiteBoard** - Main viewmodel managing sticky notes, editing, moving, layout, search, and keyboard/paste handlers
+- **VmStickyNote** - A note on the board: wraps a `MdlStickyNote` and adds where it is currently displayed
+- **MdlStickyNote** - The persisted data of a note: id, text, position (x, y), and timestamp
+- **VmPwa** - Service worker registration, install prompt, update and offline indicators
 - **VmDom** - Reactive viewport dimensions for responsive layout calculations
 - **SrvLocalStorage** - Abstraction over localStorage for saving/loading notes
+
+### Layout
+
+A note has a stored position (`model.x/y`) and a displayed position (`left/top`).
+Notes are laid out automatically in order of creation until one is moved by hand;
+from then on the stored positions are used. Search results and viewports that are
+too narrow only change displayed positions, so they never affect what is saved.
 
 ### Data Flow
 
 ```
 User Input → Alpine.js Directives → VmWhiteBoard → SrvLocalStorage → localStorage
                                          ↓
-                                   VmStickyNote[]
+                                   VmStickyNote[] (MdlStickyNote)
                                          ↓
                               Alpine.js Reactivity → DOM Update
 ```
@@ -91,9 +104,16 @@ php -S localhost:8080
 
 Then open `http://localhost:8080` in your browser.
 
+### Run Tests
+
+```bash
+npm ci
+npm test
+```
+
 ### Generate PWA Icons
 
-Before deploying, generate PNG icons from SVG sources:
+After changing an SVG icon, regenerate the PNG files:
 
 ```bash
 # Requires ImageMagick

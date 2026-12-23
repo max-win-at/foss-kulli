@@ -74,8 +74,13 @@ server {
         add_header Service-Worker-Allowed "/";
     }
 
-    # Cache static assets
-    location ~* \.(js|css|png|jpg|jpeg|gif|ico|svg)$ {
+    # Scripts and styles have no hash in their names, always revalidate them
+    location ~* \.(js|css)$ {
+        add_header Cache-Control "no-cache";
+    }
+
+    # Cache images
+    location ~* \.(png|jpg|jpeg|gif|ico|svg)$ {
         expires 1y;
         add_header Cache-Control "public, immutable";
     }
@@ -298,7 +303,7 @@ PWAs have limited App Store support, but you can use **PWABuilder** or create a 
 When updating the PWA:
 
 1. Update version in manifest.json
-2. Update CACHE_NAME in sw.js (e.g., `foss-kulli-v2`)
+2. Update CACHE_NAME in sw.js (e.g., `foss-kulli-v5`)
 3. Deploy new files
 4. Users will see update notification
 
