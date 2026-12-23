@@ -9,7 +9,6 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       include: ['js/**/*.js', 'sw.js'],
-      exclude: ['js/pwa-register.js'],
       reporter: ['text', 'html'],
     },
   },

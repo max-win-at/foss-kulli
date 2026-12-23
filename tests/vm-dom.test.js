@@ -8,6 +8,8 @@ const TEST_SELECTORS = {
   popup: ".popup",
   emptyStateContainer: ".empty-state-container",
   selectedNoteMenu: ".selected-note-menu",
+  whiteBoard: ".white-board",
+  searchInput: ".popup-search input",
   editingClass: "editing",
 };
 
@@ -86,44 +88,63 @@ describe("VmDom", () => {
     });
   });
 
-  describe("focusEditorWithContent", () => {
+  describe("focusEditor", () => {
     it("returns false when editor not found", () => {
       const vmDom = createVmDom(window, document);
-      expect(vmDom.focusEditorWithContent("test")).toBe(false);
+      expect(vmDom.focusEditor()).toBe(false);
+      expect(vmDom.isEditorFocused()).toBe(false);
     });
 
-    it("sets content and focuses editor when found", () => {
-      const el = document.createElement("div");
+    it("focuses the editor with the cursor at the end", () => {
+      const el = document.createElement("textarea");
       el.className = "note-editor";
-      el.setAttribute("contenteditable", "true");
+      el.value = "Hello\nWorld";
       document.body.appendChild(el);
 
       const vmDom = createVmDom(window, document);
-      const result = vmDom.focusEditorWithContent("Hello World");
+      expect(vmDom.isEditorFocused()).toBe(false);
 
-      expect(result).toBe(true);
-      expect(el.textContent).toBe("Hello World");
+      expect(vmDom.focusEditor()).toBe(true);
+      expect(vmDom.isEditorFocused()).toBe(true);
+      expect(el.selectionStart).toBe(11);
+      expect(el.selectionEnd).toBe(11);
 
       document.body.removeChild(el);
     });
   });
 
-  describe("getEditorContent", () => {
-    it("returns null when editor not found", () => {
-      const vmDom = createVmDom(window, document);
-      expect(vmDom.getEditorContent()).toBeNull();
+  describe("getBoardPosition", () => {
+    it("adds the scroll offset of the white board", () => {
+      const vmDom = createVmDom(window, {
+        querySelector: () => ({ scrollLeft: 5, scrollTop: 300 }),
+      });
+      expect(vmDom.getBoardPosition({ clientX: 10, clientY: 20 })).toEqual({
+        x: 15,
+        y: 320,
+      });
     });
+  });
 
-    it("returns text content when editor found", () => {
-      const el = document.createElement("div");
-      el.className = "note-editor";
-      el.textContent = "Test Content";
-      document.body.appendChild(el);
-
+  describe("isButton", () => {
+    it("detects buttons and their content", () => {
       const vmDom = createVmDom(window, document);
-      expect(vmDom.getEditorContent()).toBe("Test Content");
+      const button = document.createElement("button");
+      const icon = button.appendChild(document.createElement("span"));
 
-      document.body.removeChild(el);
+      expect(vmDom.isButton(icon)).toBe(true);
+      expect(vmDom.isButton(document.body)).toBe(false);
+      expect(vmDom.isButton(null)).toBe(false);
+    });
+  });
+
+  describe("consumeLaunchAction", () => {
+    it("returns the action once and cleans the address", () => {
+      const vmDom = createVmDom(window, document);
+      window.history.replaceState(null, "", "/?action=new");
+
+      expect(vmDom.consumeLaunchAction()).toBe("new");
+      expect(window.location.search).toBe("");
+      expect(vmDom.consumeLaunchAction()).toBeNull();
     });
   });
 
@@ -244,37 +265,6 @@ describe("VmDom", () => {
       expect(result.isOnPopup).toBe(false);
       expect(result.isOnEmptyStateContainer).toBe(false);
       expect(result.isOnSelectedNoteMenu).toBe(false);
-
-      document.body.removeChild(el);
-    });
-  });
-
-  describe("moveCursorToEnd", () => {
-    it("no-ops when element is null", () => {
-      const vmDom = createVmDom(window, document);
-
-      // Should not throw
-      expect(() => vmDom.moveCursorToEnd(null)).not.toThrow();
-    });
-
-    it("no-ops when element is undefined", () => {
-      const vmDom = createVmDom(window, document);
-
-      expect(() => vmDom.moveCursorToEnd(undefined)).not.toThrow();
-    });
-
-    it("sets selection to end of contenteditable element", () => {
-      const vmDom = createVmDom(window, document);
-      const el = document.createElement("div");
-      el.setAttribute("contenteditable", "true");
-      el.textContent = "Hello World";
-      document.body.appendChild(el);
-
-      vmDom.moveCursorToEnd(el);
-
-      // Verify that a selection was created
-      const sel = window.getSelection();
-      expect(sel.rangeCount).toBeGreaterThan(0);
 
       document.body.removeChild(el);
     });

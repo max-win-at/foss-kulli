@@ -1,6 +1,6 @@
 /**
  * VmWhiteBoard - Main Whiteboard ViewModel
- * Handles note creation, search, and about functionality
+ * Handles note creation, editing, moving, search, and about functionality
  */
 class VmWhiteBoard {
   // Timing constants
@@ -10,11 +10,16 @@ class VmWhiteBoard {
   static ICON_CYCLE_DURATION_MS = 1200;
   static ICON_ANIMATION_TOTAL_MS = 6000;
   static DELETE_ANIMATION_MS = 300;
+  // Layout constants
   static STACK_TOP_OFFSET = 24;
   static STACK_HEIGHT = 180;
+  static MENU_OFFSET = 10;
+  // Pointer travel that turns a press on the drag handle into a drag
+  static DRAG_THRESHOLD = 3;
+  static TRASH_RETENTION_DAYS = 30;
 
   /**
-   * @param {Function} noteFactory - Factory function to create notes: (text, x, y, id) => MdlStickyNote
+   * @param {Function} stickyNoteFactory - Creates sticky notes: (data) => VmStickyNote
    * @param {SrvLocalStorage} srvLocalStorage - Persistence service
    * @param {VmDom} vmDom - DOM ViewModel & Service
    * @param {Object} config - Layout configuration
@@ -24,37 +29,241 @@ class VmWhiteBoard {
    * @param {number} config.initialX - Initial X position for notes
    * @param {number} config.initialY - Initial Y position for notes
    */
-  constructor(noteFactory, srvLocalStorage, vmDom, config) {
-    this._noteFactory = noteFactory;
+  constructor(stickyNoteFactory, srvLocalStorage, vmDom, config) {
+    this._stickyNoteFactory = stickyNoteFactory;
     this._srvLocalStorage = srvLocalStorage;
     this._vmDom = vmDom;
     this._config = config;
 
-    // Initialize reactive state (direct properties for Alpine reactivity)
-    this.hintVisible = true;
-    this.viewportWidth = 800; // Default
+    // Reactive state (direct properties for Alpine reactivity)
+    // Note: Do NOT bind methods here manually. Alpine proxies the instance.
+    this.stickyNotes = [];
+    this.isSearchOpen = false;
+    this.isAboutOpen = false;
+    this.searchQuery = "";
+    this.isSaveFailed = false;
+
+    // Currently editing note (spawned immediately on typing)
+    this.editingNote = null;
+    this.isDeleting = false;
+    this.isDragging = false;
 
     // Icon Animation State
     this.deleteIcon = "delete";
     this.dragIcon = "pan_tool";
     this.iconOpacity = 1;
-    this.iconInterval = null;
-    this.iconTimeout = null;
 
-    // Note: Do NOT bind methods here manually. Alpine proxies the instance.
-
-    this.notes = [];
-    this.isSearchOpen = false;
-    this.isAboutOpen = false;
-    this.searchQuery = "";
-    this._originalPositions = null; // Store original positions during search
-
-    // Currently editing note (spawned immediately on typing)
-    this.editingNote = null;
-    this.isDeleting = false;
-
+    // Text before editing started, null while a new note is being written
+    this._originalText = null;
     // Timestamp when editing started - used to ignore blur events that fire too soon
     this._editStartTime = 0;
+    // Pressed drag handle: { pointerId, startX, startY, offsetX, offsetY }
+    this._drag = null;
+
+    this._focusTimeout = null;
+    this._deleteTimeout = null;
+    this._iconInterval = null;
+    this._iconFadeTimeout = null;
+    this._iconTimeout = null;
+  }
+
+  /**
+   * Alpine.js init method - called automatically
+   */
+  init() {
+    this._srvLocalStorage.cleanupTrash(VmWhiteBoard.TRASH_RETENTION_DAYS);
+    this.stickyNotes = this._loadStickyNotes();
+    this.layoutNotes();
+
+    // $watch callbacks run outside of dependency tracking. An Alpine.effect
+    // would subscribe to every note property the layout touches and re-run
+    // itself endlessly.
+    this.$watch("_vmDom.viewportWidth", () => this.layoutNotes());
+    this.$watch("searchQuery", () => this.layoutNotes());
+
+    if (this._vmDom.consumeLaunchAction() === "new") {
+      this.createNewNote();
+    }
+  }
+
+  // --- Derived state ---
+
+  /**
+   * Get visible (non-deleted) notes
+   * @returns {Array<VmStickyNote>}
+   */
+  get visibleNotes() {
+    return this.stickyNotes.filter((note) => !note.model.deleted);
+  }
+
+  get isSearching() {
+    return this.searchQuery.trim().length > 0;
+  }
+
+  get hasNoSearchResults() {
+    return (
+      this.isSearching &&
+      !this.visibleNotes.some((note) => this.matchesSearch(note))
+    );
+  }
+
+  /**
+   * The hint is only useful (and not in the way) on an empty board
+   */
+  get isHintVisible() {
+    return !this.editingNote && this.visibleNotes.length === 0;
+  }
+
+  /**
+   * Check if a note matches the current search query
+   * @param {VmStickyNote} note
+   * @returns {boolean}
+   */
+  matchesSearch(note) {
+    // Soft-deleted notes never match
+    if (note.model.deleted) return false;
+    return !this.isSearching || note.matches(this.searchQuery);
+  }
+
+  /**
+   * Check if a note is shown on the board (the editing note has its own card)
+   * @param {VmStickyNote} note
+   * @returns {boolean}
+   */
+  isNoteVisible(note) {
+    return this.editingNote?.id !== note.id && this.matchesSearch(note);
+  }
+
+  // View positions. These are objects on purpose: Alpine applies a style
+  // *string* by replacing the whole attribute, including the display:none
+  // that x-show has set.
+
+  getNotePosition(note) {
+    return {
+      left: `${note.left}px`,
+      top: `${note.top}px`,
+      "--note-z": note.model.z,
+    };
+  }
+
+  get editorPosition() {
+    if (!this.editingNote) return {};
+    return {
+      left: `${this.editingNote.left}px`,
+      top: `${this.editingNote.top}px`,
+    };
+  }
+
+  get menuPosition() {
+    if (!this.editingNote) return {};
+    const { noteHeight } = this._config;
+    return {
+      left: `${this.editingNote.left}px`,
+      top: `${this.editingNote.top + noteHeight + VmWhiteBoard.MENU_OFFSET}px`,
+    };
+  }
+
+  // --- Persistence ---
+
+  /**
+   * Persist current notes
+   */
+  save() {
+    this.isSaveFailed = !this._srvLocalStorage.saveNotes(
+      this.stickyNotes.map((note) => note.model),
+    );
+  }
+
+  /**
+   * Persist the note that is being written when the page may go away. Without
+   * one everything is stored already, and saving again could overwrite newer
+   * changes from another tab.
+   */
+  saveDraft() {
+    if (this.editingNote) this.save();
+  }
+
+  /**
+   * Create viewmodels for the stored notes
+   * @returns {Array<VmStickyNote>}
+   */
+  _loadStickyNotes() {
+    const knownIds = new Set();
+    return this._srvLocalStorage
+      .loadNotes()
+      .filter((data) => !data?.deleted && data?.text?.trim?.())
+      .map((data) => {
+        // Older versions could store the same id twice, x-for needs unique keys
+        const id = knownIds.has(data.id) ? undefined : data.id;
+        knownIds.add(id);
+        return this._stickyNoteFactory({ ...data, id });
+      });
+  }
+
+  /**
+   * Handle storage changes made by another tab, without disturbing a note
+   * that is being edited in this one
+   * @param {StorageEvent} event
+   */
+  onStorageChange(event) {
+    if (!this._srvLocalStorage.isNotesKey(event.key)) return;
+
+    const stickyNotes = this._loadStickyNotes();
+    if (this.editingNote && !this.isDeleting) {
+      const index = stickyNotes.findIndex((n) => n.id === this.editingNote.id);
+      if (index >= 0) {
+        stickyNotes[index] = this.editingNote;
+      } else {
+        stickyNotes.push(this.editingNote);
+      }
+    }
+    this.stickyNotes = stickyNotes;
+    this.layoutNotes();
+  }
+
+  // --- Layout ---
+
+  /**
+   * Update where notes are displayed. Never touches stored positions.
+   * - search results flow from the start of the board, newest first
+   * - boards arranged by hand show stored positions, as long as they fit
+   * - everything else flows in order of creation
+   */
+  layoutNotes() {
+    const notes = this.visibleNotes;
+
+    if (this.isSearching) {
+      this._flowNotes(
+        notes
+          .filter((note) => this.matchesSearch(note))
+          .sort((a, b) => b.model.createdAt - a.model.createdAt),
+      );
+    } else if (this._isArranged(notes) && this._fitsViewport(notes)) {
+      for (const note of notes) {
+        note.displayAt(note.model.x, note.model.y);
+      }
+    } else {
+      this._flowNotes(notes);
+    }
+  }
+
+  _isArranged(notes) {
+    return notes.some((note) => note.model.placed);
+  }
+
+  _fitsViewport(notes) {
+    return notes.every(
+      (note) =>
+        note.model.x + this._config.noteWidth <= this._vmDom.viewportWidth,
+    );
+  }
+
+  /**
+   * Check if a note at a position ends before the right margin of the viewport
+   */
+  _fitsRow(x) {
+    const { noteWidth, noteGap } = this._config;
+    return x + noteWidth <= this._vmDom.viewportWidth - noteGap;
   }
 
   /**
@@ -66,238 +275,217 @@ class VmWhiteBoard {
   }
 
   /**
-   * Calculate start X position for a row based on Y coordinate
-   * Used for smart wrap logic - rows below the note stack can start from left edge
-   * @param {number} rowY - Y coordinate of the row
-   * @returns {number} - Starting X position
+   * Get the first position of the first row at or below y. Rows below the note
+   * stack start at the left edge, rows beside it to the right of the stack.
+   * @param {number} y
+   * @returns {{x: number, y: number}}
    */
-  _getStartXForRow(rowY) {
-    return rowY > this._stackBottom
-      ? this._config.noteGap
-      : this._config.initialX;
-  }
-
-  /**
-   * Focus the note editor and set its content from current editingNote
-   * Extracted to avoid duplicate logic in startEditing and editNote
-   * IMPORTANT: Reads this.editingNote.text at execution time (not call time)
-   * to avoid stale closure references when quickly switching notes
-   */
-  _focusEditor() {
-    this._editStartTime = Date.now();
-
-    setTimeout(() => {
-      if (!this.editingNote) return;
-      // Read text from current editingNote, not from a closure parameter
-      this._vmDom.focusEditorWithContent(this.editingNote.text);
-    }, VmWhiteBoard.EDITOR_FOCUS_DELAY_MS);
-  }
-
-  /**
-   * Get visible (non-deleted) notes
-   * @returns {Array<MdlStickyNote>}
-   */
-  get visibleNotes() {
-    return this.notes.filter((n) => !n.deleted);
-  }
-
-  /**
-   * Check if a note matches the current search query
-   * @param {MdlStickyNote} note
-   * @returns {boolean}
-   */
-  matchesSearch(note) {
-    // Soft-deleted notes never match
-    if (note.deleted) return false;
-
-    if (!this.searchQuery || this.searchQuery.trim() === "") {
-      return true;
+  _getRowStart(y) {
+    const { initialX, noteGap } = this._config;
+    if (y <= this._stackBottom && this._fitsRow(initialX)) {
+      return { x: initialX, y };
     }
-    if (!note || !note.text) {
-      return false;
-    }
-    const query = this.searchQuery.toLowerCase();
-    return note.text.toLowerCase().includes(query);
+    return { x: noteGap, y: Math.max(y, this._stackBottom + noteGap) };
   }
 
   /**
-   * Apply search filter and reposition matching notes
-   * Called when searchQuery changes
+   * Display notes row by row in the given order
+   * @param {Array<VmStickyNote>} notes
    */
-  applySearchFilter() {
-    if (!this.searchQuery || this.searchQuery.trim() === "") {
-      // Restore original positions when clearing search
-      this.restorePositions();
-      return;
-    }
+  _flowNotes(notes) {
+    const { noteWidth, noteHeight, noteGap, initialY } = this._config;
+    let position = this._getRowStart(initialY);
+    let isRowEmpty = true;
 
-    // Save original positions if not already saved (only for visible notes)
-    if (!this._originalPositions) {
-      this._originalPositions = new Map();
-      for (const note of this.visibleNotes) {
-        this._originalPositions.set(note.id, { x: note.x, y: note.y });
+    for (const note of notes) {
+      if (!isRowEmpty && !this._fitsRow(position.x)) {
+        position = this._getRowStart(position.y + noteHeight + noteGap);
       }
-    }
-
-    // Get matching notes and sort by date (newest first)
-    const matchingNotes = this.visibleNotes
-      .filter((note) => this.matchesSearch(note))
-      .sort((a, b) => b.createdAt - a.createdAt);
-
-    // Reposition matching notes from the beginning
-    const currentViewportWidth = this.viewportWidth;
-    let currentX = this._config.initialX;
-    let currentY = this._config.initialY;
-
-    for (const note of matchingNotes) {
-      // Check if note would overflow current row
-      if (
-        currentX + this._config.noteWidth >
-        currentViewportWidth - this._config.noteGap
-      ) {
-        // Move to next row
-        currentY += this._config.noteHeight + this._config.noteGap;
-        currentX = this._getStartXForRow(currentY);
-      }
-
-      note.x = currentX;
-      note.y = currentY;
-
-      currentX += this._config.noteWidth + this._config.noteGap;
+      note.displayAt(position.x, position.y);
+      position.x += noteWidth + noteGap;
+      isRowEmpty = false;
     }
   }
 
   /**
-   * Restore original note positions after search is cleared
+   * Calculate the stored position for a new note: right of the newest note, or
+   * in a new row below all notes if there is no space
+   * @returns {{x: number, y: number}}
    */
-  restorePositions() {
-    if (!this._originalPositions) return;
+  getNextNotePosition() {
+    const { noteWidth, noteHeight, noteGap, initialY } = this._config;
+    const models = this.visibleNotes.map((note) => note.model);
+    if (models.length === 0) return this._getRowStart(initialY);
 
-    for (const note of this.visibleNotes) {
-      const original = this._originalPositions.get(note.id);
-      if (original) {
-        note.x = original.x;
-        note.y = original.y;
-      }
-    }
+    const newest = models[models.length - 1];
+    const x = newest.x + noteWidth + noteGap;
+    const y = newest.y;
+    const isFree = models.every(
+      (model) =>
+        Math.abs(model.x - x) >= noteWidth ||
+        Math.abs(model.y - y) >= noteHeight,
+    );
+    if (isFree && this._fitsRow(x)) return { x, y };
 
-    this._originalPositions = null;
+    const lowestY = Math.max(...models.map((model) => model.y));
+    return this._getRowStart(lowestY + noteHeight + noteGap);
   }
 
   /**
-   * Clear the search query
+   * Create a note and add it to the board. Always appended, so that the array
+   * order stays stable.
+   * @param {string} text
+   * @returns {VmStickyNote}
    */
-  clearSearch() {
-    this.searchQuery = "";
-    this.restorePositions();
-  }
-
-  /**
-   * Alpine.js init method - called automatically
-   */
-  init() {
-    // 1. Subscribe to VmDom property changes
-    // Since vmDom is reactive, we can use Alpine.effect to track changes
-    Alpine.effect(() => {
-      // Accessing the property creates a dependency
-      const width = this._vmDom.viewportWidth;
-      // Update local state and react
-      this.updateViewport(width);
+  _addNote(text) {
+    const note = this._stickyNoteFactory({
+      text,
+      ...this.getNextNotePosition(),
+      placed: this._isArranged(this.visibleNotes),
+      z: this._getTopZ(),
     });
-
-    // 2. Watch for search query changes
-    Alpine.effect(() => {
-      // Accessing searchQuery creates a dependency
-      const query = this.searchQuery;
-      this.applySearchFilter();
-    });
-
-    // 3. Clean up old trash
-    this._srvLocalStorage.cleanupTrash(30);
-
-    // 4. Load persisted notes
-    const loadedData = this._srvLocalStorage.loadNotes();
-    if (loadedData && loadedData.length > 0) {
-      this.notes = loadedData.map(
-        (data) =>
-          new MdlStickyNote(
-            data.id,
-            data.text,
-            data.x,
-            data.y,
-            data.createdAt,
-            data.deleted || false,
-          ),
-      );
-    }
+    this.stickyNotes.push(note);
+    this.layoutNotes();
+    return note;
   }
 
-  /**
-   * Update viewport width
-   * @param {number} width
-   */
-  updateViewport(width) {
-    this.viewportWidth = width;
-    this.rearrangeNotes();
+  _getTopZ() {
+    return Math.max(0, ...this.visibleNotes.map((note) => note.model.z)) + 1;
   }
 
-  /**
-   * Persist current notes
-   */
-  save() {
-    this._srvLocalStorage.saveNotes(this.notes);
-  }
+  // --- Creating notes ---
 
   /**
    * Handle keydown events on the white board
    * @param {KeyboardEvent} event
    */
   onKeyDown(event) {
-    // Ignore if popup is open or if it's a modifier key combo
-    if (this.isSearchOpen || this.isAboutOpen) return;
-    if (event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.isComposing) return;
 
-    // Ignore special keys
-    const ignoredKeys = [
-      "Escape",
-      "Tab",
-      "Shift",
-      "Control",
-      "Alt",
-      "Meta",
-      "CapsLock",
-    ];
-    if (ignoredKeys.includes(event.key)) return;
-
-    // If already editing, let the contenteditable handle input
-    if (this.editingNote) return;
-
-    // Handle Escape - cancel editing without saving
     if (event.key === "Escape") {
-      this.cancelEditing();
+      if (this.isSearchOpen || this.isAboutOpen) {
+        this.closePopups();
+      } else {
+        this.cancelEditing();
+      }
       return;
     }
 
-    // Start editing on first printable character
-    if (event.key.length === 1) {
-      this.startEditing(event.key);
+    if (this.isSearchOpen || this.isAboutOpen) return;
+    // The editor handles its own input
+    if (this._vmDom.isEditorFocused()) return;
+    // Leave keys that operate a focused button alone
+    if (
+      (event.key === " " || event.key === "Enter") &&
+      this._vmDom.isButton(event.target)
+    ) {
+      return;
+    }
+
+    const text = this._getTypedText(event);
+    if (text === null) return;
+
+    event.preventDefault();
+    this._typeText(text);
+  }
+
+  /**
+   * Get the text a keydown event stands for
+   * @param {KeyboardEvent} event
+   * @returns {string|null} - Null for shortcuts and special keys
+   */
+  _getTypedText(event) {
+    // AltGr (needed for @, €, [ ... on many layouts) reports as Ctrl+Alt
+    const isAltGraph = event.getModifierState?.("AltGraph") ?? false;
+    if (!isAltGraph && (event.ctrlKey || event.metaKey || event.altKey)) {
+      return null;
+    }
+    if (event.key === "Enter" && this.editingNote) return "\n";
+    return event.key.length === 1 ? event.key : null;
+  }
+
+  /**
+   * Handle text typed outside of the editor: spawn a note, or append to the one
+   * that was just spawned while its editor is not focused yet
+   * @param {string} text
+   */
+  _typeText(text) {
+    if (this.isDeleting) this._finishDeleting();
+
+    if (this.editingNote) {
+      this.updateEditingText(this.editingNote.text + text);
+      this._focusEditor();
+    } else {
+      this.startEditing(text);
+    }
+  }
+
+  /**
+   * Handle input from hidden input element (mobile)
+   * @param {InputEvent} event
+   */
+  onInput(event) {
+    const input = event.target;
+    if (input.value.length === 0) return;
+    this._typeText(input.value);
+    input.value = "";
+  }
+
+  /**
+   * Handle blur from hidden input (mobile)
+   * @param {FocusEvent} event
+   */
+  onInputBlur(event) {
+    event.target.value = "";
+  }
+
+  /**
+   * Handle paste events
+   * @param {ClipboardEvent} event
+   */
+  onPaste(event) {
+    if (this.isSearchOpen || this.isAboutOpen) return;
+    if (this.editingNote) return; // Let the editor handle paste during editing
+
+    const text = event.clipboardData?.getData("text");
+    if (text && text.trim().length > 0) {
+      this.createNote(text.trim().replace(/\r\n?/g, "\n"));
       event.preventDefault();
     }
   }
 
   /**
-   * Start editing a new note immediately
-   * @param {string} initialChar - First character typed
+   * Create a new sticky note at the calculated position (for paste)
+   * @param {string} text - Note content
    */
-  startEditing(initialChar) {
-    const position = this.getNextNotePosition();
-    const newNote = this._noteFactory(initialChar, position.x, position.y);
+  createNote(text) {
+    const { id } = this._addNote(text);
+    this.save();
+    this.$nextTick(() => this._vmDom.revealNote(id));
+  }
 
-    // Add to array immediately so array order stays stable
-    this.notes.push(newNote);
-    this.editingNote = newNote;
+  /**
+   * Create a new empty note and start editing immediately
+   * Called when clicking the note stack/plus icon
+   */
+  createNewNote() {
+    if (this.isDeleting) this._finishDeleting();
+    // Prevent creating multiple editing notes if double clicked quickly
+    if (this.editingNote) return;
+    this.startEditing("");
+  }
 
-    // Focus editor - reads text from this.editingNote at execution time
+  // --- Editing notes ---
+
+  /**
+   * Start editing a new note immediately
+   * @param {string} initialText - What was typed so far
+   */
+  startEditing(initialText) {
+    this.closePopups();
+    this.editingNote = this._addNote(initialText);
+    this._originalText = null;
+    this._editStartTime = Date.now();
     this._focusEditor();
   }
 
@@ -307,47 +495,50 @@ class VmWhiteBoard {
    * @param {string} noteId - ID of the note to edit
    */
   editNoteById(noteId) {
-    const note = this.notes.find((n) => n.id === noteId);
-    if (!note) {
-      return;
-    }
-    this.editNote(note);
-  }
+    const note = this.visibleNotes.find((n) => n.id === noteId);
+    if (!note || this.editingNote?.id === noteId) return;
 
-  /**
-   * Start editing an existing note
-   * @param {MdlStickyNote} note
-   */
-  editNote(note) {
-    // If already editing the same note, do nothing
-    if (this.editingNote && this.editingNote.id === note.id) {
-      return;
-    }
+    if (this.isDeleting) this._finishDeleting();
+    this.confirmEditing();
+    this.closePopups();
 
-    // If editing a different note, save it first before switching
-    if (this.editingNote) {
-      // Save the current note's text before switching
-      this.save();
-      this.stopIconAnimation();
-    }
-
-    // Set as editing - note stays in the array, we just reference it
+    // Note stays in the array, we just reference it
     this.editingNote = note;
-
-    this.startIconAnimation(); // Start toggling icons
-
-    // Focus editor - reads text from this.editingNote at execution time
+    this._originalText = note.text;
+    this._editStartTime = Date.now();
+    this.startIconAnimation();
     this._focusEditor();
   }
 
   /**
-   * Helper to get safe styling for the menu
+   * Focus the note editor as soon as it is displayed
    */
-  getMenuPosition() {
-    if (!this.editingNote) return "display: none;";
-    const x = parseInt(this.editingNote.x) || 0;
-    const y = parseInt(this.editingNote.y) || 0;
-    return `left: ${x}px; top: ${y + 190}px;`;
+  _focusEditor() {
+    clearTimeout(this._focusTimeout);
+    this._focusTimeout = setTimeout(() => {
+      if (this.editingNote) this._vmDom.focusEditor();
+    }, VmWhiteBoard.EDITOR_FOCUS_DELAY_MS);
+  }
+
+  /**
+   * Update editing note text from the editor. Persisted on confirm.
+   * @param {string} text
+   */
+  updateEditingText(text) {
+    if (this.editingNote) {
+      this.editingNote.model.text = text;
+    }
+  }
+
+  /**
+   * Handle keydown in the note editor. Plain Enter inserts a newline.
+   * @param {KeyboardEvent} event
+   */
+  onEditingKeyDown(event) {
+    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      this.confirmEditing();
+    }
   }
 
   /**
@@ -355,110 +546,187 @@ class VmWhiteBoard {
    * Confirms editing unless blur happened too soon after starting to edit
    */
   onEditorBlur() {
-    const timeSinceEditStart = Date.now() - this._editStartTime;
-
     // Ignore blur events that fire within threshold of starting to edit
     // These are caused by the programmatic focus, not user action
-    if (timeSinceEditStart < VmWhiteBoard.BLUR_IGNORE_THRESHOLD_MS) {
-      return;
-    }
-
-    if (this.isDeleting) {
-      return;
-    }
+    const timeSinceEditStart = Date.now() - this._editStartTime;
+    if (timeSinceEditStart < VmWhiteBoard.BLUR_IGNORE_THRESHOLD_MS) return;
+    if (this._drag) return;
 
     this.confirmEditing();
   }
 
   /**
-   * Confirm the editing note - note stays in array, soft-delete if empty
+   * Finish editing and keep the text. Notes without text are removed.
    */
   confirmEditing() {
-    if (this.editingNote) {
-      // If text is empty, soft-delete the note (set deleted flag instead of array mutation)
-      if (this.editingNote.text.trim().length === 0) {
-        this.editingNote.deleted = true;
-      }
-      this.save(); // Persist
-    }
-    this.editingNote = null;
-    this.stopIconAnimation(); // Stop anims
+    // While deleting, the card is only still there for its animation
+    if (!this.editingNote || this.isDeleting) return;
+
+    if (this.editingNote.isEmpty) this._removeEditingNote();
+    this._stopEditing();
   }
 
   /**
-   * Cancel editing - for new empty notes, soft-delete. For existing notes, keep.
+   * Finish editing and discard what was typed: a new note disappears, an
+   * existing note gets its previous text back
    */
   cancelEditing() {
-    // If the note has no text (new note that was cancelled), soft-delete it
-    if (this.editingNote && this.editingNote.text.trim().length === 0) {
-      this.editingNote.deleted = true;
+    if (!this.editingNote || this.isDeleting) return;
+
+    if (this._originalText === null) {
+      this._removeEditingNote();
+    } else {
+      this.editingNote.model.text = this._originalText;
     }
-    this.editingNote = null;
-    this.stopIconAnimation(); // Stop anims
+    this._stopEditing();
   }
 
   /**
-   * Delete the currently editing note (soft-delete)
+   * Soft-delete the editing note, keeping its last non-empty text in the trash
+   */
+  _removeEditingNote() {
+    const { model, isEmpty } = this.editingNote;
+    const text = isEmpty ? this._originalText : model.text;
+    if (text) this._srvLocalStorage.moveToTrash({ ...model, text });
+    // Set a flag instead of removing from the array, to keep x-for stable
+    model.deleted = true;
+  }
+
+  _stopEditing() {
+    clearTimeout(this._focusTimeout);
+    this.stopIconAnimation();
+    this._drag = null;
+    this.isDragging = false;
+    this.editingNote = null;
+    this._originalText = null;
+    this.save();
+    this.layoutNotes();
+  }
+
+  /**
+   * Delete the currently editing note. Deleted right away, the card only stays
+   * until its animation has finished.
    */
   deleteEditingNote() {
+    if (!this.editingNote || this.isDeleting) return;
+
+    this.stopIconAnimation();
+    this._removeEditingNote();
+    this.save();
     this.isDeleting = true;
-    this.stopIconAnimation(); // Stop anims
-
-    // Wait for animation to finish
-    setTimeout(() => {
-      // Move to trash before soft-deleting
-      this._srvLocalStorage.moveToTrash(this.editingNote);
-
-      // Soft-delete: set flag instead of removing from array
-      this.editingNote.deleted = true;
-
-      this.editingNote = null;
-      this.isDeleting = false;
-      this.save();
-    }, VmWhiteBoard.DELETE_ANIMATION_MS);
+    this._deleteTimeout = setTimeout(
+      () => this._finishDeleting(),
+      VmWhiteBoard.DELETE_ANIMATION_MS,
+    );
   }
+
+  _finishDeleting() {
+    clearTimeout(this._deleteTimeout);
+    this.isDeleting = false;
+    this._stopEditing();
+  }
+
+  // --- Moving notes ---
+
+  /**
+   * Handle the drag handle being pressed
+   * @param {PointerEvent} event
+   */
+  onDragStart(event) {
+    if (!this.editingNote || this._drag || event.button > 0) return;
+
+    this.stopIconAnimation(); // Interaction stops auto-anim
+    this.dragIcon = "touch_app";
+    this._vmDom.capturePointer(event);
+
+    const { x, y } = this._vmDom.getBoardPosition(event);
+    this._drag = {
+      pointerId: event.pointerId,
+      startX: x,
+      startY: y,
+      offsetX: x - this.editingNote.left,
+      offsetY: y - this.editingNote.top,
+    };
+  }
+
+  /**
+   * Move the editing note along with the pointer
+   * @param {PointerEvent} event
+   */
+  onDragMove(event) {
+    if (!this._drag || event.pointerId !== this._drag.pointerId) return;
+
+    const { x, y } = this._vmDom.getBoardPosition(event);
+    if (!this.isDragging) {
+      const { startX, startY } = this._drag;
+      const distance = Math.hypot(x - startX, y - startY);
+      if (distance < VmWhiteBoard.DRAG_THRESHOLD) return;
+
+      this.isDragging = true;
+      // From now on the board is arranged by hand: keep every other note
+      // exactly where it is displayed
+      for (const note of this.visibleNotes) {
+        note.placeAt(note.left, note.top);
+      }
+    }
+
+    const { noteWidth, noteGap } = this._config;
+    const maxX = Math.max(0, this._vmDom.viewportWidth - noteWidth - noteGap);
+    this.editingNote.placeAt(
+      Math.round(Math.min(Math.max(0, x - this._drag.offsetX), maxX)),
+      Math.round(Math.max(0, y - this._drag.offsetY)),
+    );
+    this.$nextTick(() => this._vmDom.revealEditingNote());
+  }
+
+  /**
+   * Drop the note
+   * @param {PointerEvent} event
+   */
+  onDragEnd(event) {
+    if (!this._drag || event.pointerId !== this._drag.pointerId) return;
+
+    if (this.isDragging) {
+      this.editingNote.model.z = this._getTopZ();
+      this.save();
+    }
+    this._drag = null;
+    this.isDragging = false;
+    this.dragIcon = "pan_tool";
+  }
+
+  // --- Interactive Icon States ---
 
   startIconAnimation() {
     this.stopIconAnimation(); // clear existing
 
     // Start Interval loop (Fade Out -> Swap -> Fade In)
-    this.iconInterval = setInterval(() => {
-      // 1. Fade Out
+    this._iconInterval = setInterval(() => {
       this.iconOpacity = 0;
 
-      // 2. Wait for fade out, then Swap & Fade In
-      setTimeout(() => {
+      this._iconFadeTimeout = setTimeout(() => {
         this.deleteIcon =
           this.deleteIcon === "delete" ? "delete_forever" : "delete";
         this.dragIcon = this.dragIcon === "pan_tool" ? "touch_app" : "pan_tool";
-
-        // 3. Fade In
         this.iconOpacity = 1;
       }, VmWhiteBoard.ICON_FADE_DURATION_MS);
     }, VmWhiteBoard.ICON_CYCLE_DURATION_MS);
 
     // Stop after configured duration
-    this.iconTimeout = setTimeout(() => {
+    this._iconTimeout = setTimeout(() => {
       this.stopIconAnimation();
     }, VmWhiteBoard.ICON_ANIMATION_TOTAL_MS);
   }
 
   stopIconAnimation() {
-    if (this.iconInterval) {
-      clearInterval(this.iconInterval);
-      this.iconInterval = null;
-    }
-    if (this.iconTimeout) {
-      clearTimeout(this.iconTimeout);
-      this.iconTimeout = null;
-    }
+    clearInterval(this._iconInterval);
+    clearTimeout(this._iconFadeTimeout);
+    clearTimeout(this._iconTimeout);
     // Reset defaults
     this.deleteIcon = "delete";
     this.dragIcon = "pan_tool";
     this.iconOpacity = 1;
   }
-
-  // --- Interactive Icon States ---
 
   onDeleteEnter() {
     this.stopIconAnimation(); // Interaction stops auto-anim
@@ -469,131 +737,63 @@ class VmWhiteBoard {
     this.deleteIcon = "delete";
   }
 
-  onDragStart() {
-    this.stopIconAnimation(); // Interaction stops auto-anim
-    this.dragIcon = "touch_app";
-  }
-
-  onDragEnd() {
-    this.dragIcon = "pan_tool";
-  }
-
-  /**
-   * Update editing note text from contenteditable
-   * @param {string} text
-   */
-  updateEditingText(text) {
-    if (this.editingNote) {
-      this.editingNote.text = text;
-      // No save here (wait for commit)
-    }
-  }
-
-  /**
-   * Handle keydown in the editing note
-   * @param {KeyboardEvent} event
-   */
-  onEditingKeyDown(event) {
-    // Ctrl+Enter to confirm
-    if (event.key === "Enter" && (event.ctrlKey || event.metaKey)) {
-      event.preventDefault();
-      this.confirmEditing();
-    } else if (event.key === "Escape") {
-      event.preventDefault();
-      this.cancelEditing();
-    }
-    // Allow keys to bubble for normal typing (including plain Enter for newlines)
-  }
-
-  /**
-   * Handle paste events
-   * @param {ClipboardEvent} event
-   */
-  onPaste(event) {
-    if (this.isSearchOpen || this.isAboutOpen) return;
-    if (this.editingNote) return; // Let contenteditable handle paste during editing
-
-    const text = event.clipboardData?.getData("text");
-    if (text && text.trim().length > 0) {
-      this.createNote(text.trim());
-      event.preventDefault();
-    }
-  }
-
-  /**
-   * Handle input from hidden input element (mobile)
-   * @param {InputEvent} event
-   */
-  onInput(event) {
-    const input = event.target;
-    const text = input.value;
-
-    if (text && text.length > 0) {
-      // Start editing if not already
-      if (!this.editingNote) {
-        this.startEditing(text);
-        input.value = "";
-      }
-    }
-  }
-
-  /**
-   * Handle blur from hidden input (mobile)
-   * @param {FocusEvent} event
-   */
-  onInputBlur(event) {
-    const input = event.target;
-    input.value = "";
-  }
+  // --- Popups ---
 
   /**
    * Toggle search popup visibility
    */
   toggleSearch() {
-    this.isSearchOpen = !this.isSearchOpen;
+    if (this.isSearchOpen) {
+      this.closePopups();
+      return;
+    }
+    this.confirmEditing();
     this.isAboutOpen = false;
+    this.isSearchOpen = true;
+    setTimeout(() => {
+      if (this.isSearchOpen) this._vmDom.focusSearchInput();
+    }, VmWhiteBoard.EDITOR_FOCUS_DELAY_MS);
   }
 
   /**
    * Toggle about popup visibility
    */
   toggleAbout() {
-    this.isAboutOpen = !this.isAboutOpen;
-    this.isSearchOpen = false;
+    const isOpening = !this.isAboutOpen;
+    this.closePopups();
+    this.isAboutOpen = isOpening;
   }
 
   /**
-   * Close all popups
+   * Close all popups. The search ends with its popup, otherwise notes would
+   * stay hidden without any visible reason.
    */
   closePopups() {
     this.isSearchOpen = false;
     this.isAboutOpen = false;
+    this.clearSearch();
+  }
+
+  /**
+   * Clear the search query
+   */
+  clearSearch() {
+    this.searchQuery = "";
+    this.layoutNotes();
   }
 
   /**
    * Handle click on the whiteboard background
-   * Confirms editing if clicking outside notes
+   * Closes the search or confirms editing if clicking outside notes
    * @param {MouseEvent} event
    */
   onWhiteBoardClick(event) {
-    // Only act if we have an editing note
-    if (!this.editingNote) return;
+    if (!this.editingNote && !this.isSearchOpen) return;
 
-    // Analyze click target using semantic DOM methods
+    // Clicks on notes, buttons, popups and the stack are handled there
     const clickAnalysis = this._vmDom.analyzeClickTarget(event.target);
-
-    // If clicked on a non-editing sticky note, let editNoteById handle it
-    if (clickAnalysis.isOnStickyNote && !clickAnalysis.isOnEditingStickyNote) {
-      return;
-    }
-
-    // If clicked on the editing note itself, don't deselect
-    if (clickAnalysis.isOnEditingStickyNote) {
-      return;
-    }
-
-    // If clicked on FABs, popups, stack, or menu - don't deselect
     if (
+      clickAnalysis.isOnStickyNote ||
       clickAnalysis.isOnFab ||
       clickAnalysis.isOnPopup ||
       clickAnalysis.isOnEmptyStateContainer ||
@@ -602,108 +802,7 @@ class VmWhiteBoard {
       return;
     }
 
-    // Otherwise, deselect (clicked on whiteboard background, hidden-input, etc.)
+    this.closePopups();
     this.confirmEditing();
-  }
-
-  /**
-   * Create a new empty note and start editing immediately
-   * Called when clicking the note stack/plus icon
-   */
-  createNewNote() {
-    // Prevent creating multiple editing notes if double clicked quickly
-    if (this.editingNote) return;
-    this.startEditing("");
-  }
-
-  /**
-   * Create a new sticky note at the calculated position (for paste)
-   * @param {string} text - Note content
-   */
-  createNote(text) {
-    const position = this.getNextNotePosition();
-    const note = this._noteFactory(text, position.x, position.y);
-    this.notes.push(note);
-    this.save(); // Persist
-  }
-
-  /**
-   * Calculate the next note position
-   * Places right of rightmost note, or below leftmost if would overflow
-   * @returns {{x: number, y: number}}
-   */
-  getNextNotePosition() {
-    // Use visibleNotes to exclude soft-deleted notes
-    const allNotes = this.visibleNotes;
-
-    if (allNotes.length === 0) {
-      return { x: this._config.initialX, y: this._config.initialY };
-    }
-
-    const currentViewportWidth = this.viewportWidth;
-
-    // Use the last note in the list as the reference
-    const lastNote = allNotes[allNotes.length - 1];
-
-    // Calculate position to the right of the last note
-    const newX = lastNote.x + this._config.noteWidth + this._config.noteGap;
-    const newY = lastNote.y;
-
-    // Check if it would overflow
-    if (
-      newX + this._config.noteWidth <=
-      currentViewportWidth - this._config.noteGap
-    ) {
-      return { x: newX, y: newY };
-    }
-
-    // Overflow: Start a new row
-    let lowestY = allNotes[0].y;
-    for (const note of allNotes) {
-      if (note.y > lowestY) {
-        lowestY = note.y;
-      }
-    }
-
-    const nextRowY = lowestY + this._config.noteHeight + this._config.noteGap;
-    const startX = this._getStartXForRow(nextRowY);
-
-    return {
-      x: startX,
-      y: nextRowY,
-    };
-  }
-
-  /**
-   * Rearrange all visible notes to fit the current viewport width
-   * Called on window resize
-   */
-  rearrangeNotes() {
-    // Filter deleted notes but maintain original array order
-    const visibleNotes = this.notes.filter((n) => !n.deleted);
-
-    if (visibleNotes.length === 0) return;
-
-    const currentViewportWidth = this.viewportWidth;
-    let currentX = this._config.initialX;
-    let currentY = this._config.initialY;
-
-    for (const note of visibleNotes) {
-      // Check if note would overflow current row
-      if (
-        currentX + this._config.noteWidth >
-        currentViewportWidth - this._config.noteGap
-      ) {
-        // Move to next row
-        currentY += this._config.noteHeight + this._config.noteGap;
-        currentX = this._getStartXForRow(currentY);
-      }
-
-      note.x = currentX;
-      note.y = currentY;
-
-      currentX += this._config.noteWidth + this._config.noteGap;
-    }
-    this.save(); // Persist positions after rearrange
   }
 }

@@ -2,12 +2,12 @@
   "name": "Foss Kulli - Sticky Notes",
   "short_name": "Foss Kulli",
   "description": "A simple, fast, and beautiful sticky notes app for capturing your thoughts",
-  "start_url": "/",
+  "start_url": "./",
   "display": "standalone",
   "background_color": "#e1f5fe",
   "theme_color": "#6200ee",
   "orientation": "any",
-  "scope": "/",
+  "scope": "./",
   "lang": "en",
   "categories": ["productivity", "utilities"],
   "icons": [
@@ -99,7 +99,7 @@
       "name": "Create New Note",
       "short_name": "New Note",
       "description": "Quickly create a new sticky note",
-      "url": "/?action=new",
+      "url": "./?action=new",
       "icons": [
         {
           "src": "icons/shortcut-new.png",

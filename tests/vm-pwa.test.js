@@ -69,100 +69,52 @@ describe("VmPwa", () => {
   });
 
   describe("init", () => {
-    it("calls service worker registration method", async () => {
-      const { pwa } = createPwa();
-      const registerSpy = vi
-        .spyOn(pwa, "_registerServiceWorker")
-        .mockResolvedValue();
-      const installSpy = vi
-        .spyOn(pwa, "_setupInstallPrompt")
-        .mockImplementation(() => {});
-      const networkSpy = vi
-        .spyOn(pwa, "_setupNetworkStatus")
-        .mockImplementation(() => {});
+    it("registers the service worker and reads the network status", async () => {
+      const { pwa, mockNavigator, mockServiceWorker } = createPwa();
+      mockNavigator.onLine = false;
 
       pwa.init();
 
-      expect(registerSpy).toHaveBeenCalled();
-      expect(installSpy).toHaveBeenCalled();
-      expect(networkSpy).toHaveBeenCalled();
-    });
-  });
-
-  describe("_setupInstallPrompt", () => {
-    it("listens for beforeinstallprompt event", () => {
-      const { pwa, mockWindow } = createPwa();
-
-      pwa._setupInstallPrompt();
-
-      expect(mockWindow.addEventListener).toHaveBeenCalledWith(
-        "beforeinstallprompt",
-        expect.any(Function),
-      );
-    });
-
-    it("listens for appinstalled event", () => {
-      const { pwa, mockWindow } = createPwa();
-
-      pwa._setupInstallPrompt();
-
-      expect(mockWindow.addEventListener).toHaveBeenCalledWith(
-        "appinstalled",
-        expect.any(Function),
-      );
-    });
-
-    it("shows install button on beforeinstallprompt", () => {
-      const { pwa, mockWindow } = createPwa();
-      let beforeInstallHandler;
-      mockWindow.addEventListener = vi.fn((event, handler) => {
-        if (event === "beforeinstallprompt") {
-          beforeInstallHandler = handler;
-        }
+      expect(mockServiceWorker.register).toHaveBeenCalledWith("/sw.js", {
+        scope: "/",
       });
-
-      pwa._setupInstallPrompt();
-
-      const mockEvent = { preventDefault: vi.fn() };
-      beforeInstallHandler(mockEvent);
-
-      expect(mockEvent.preventDefault).toHaveBeenCalled();
-      expect(pwa._installPromptEvent).toBe(mockEvent);
-      expect(pwa.showInstallButton).toBe(true);
-    });
-  });
-
-  describe("_setupNetworkStatus", () => {
-    it("listens for online and offline events", () => {
-      const { pwa, mockWindow } = createPwa();
-
-      pwa._setupNetworkStatus();
-
-      expect(mockWindow.addEventListener).toHaveBeenCalledWith(
-        "online",
-        expect.any(Function),
-      );
-      expect(mockWindow.addEventListener).toHaveBeenCalledWith(
-        "offline",
-        expect.any(Function),
-      );
-    });
-
-    it("shows offline indicator when navigator.onLine is false", () => {
-      const { pwa, mockWindow, mockNavigator } = createPwa();
-      mockNavigator.onLine = false;
-
-      pwa._setupNetworkStatus();
-
       expect(pwa.showOfflineIndicator).toBe(true);
     });
+  });
 
-    it("hides offline indicator when navigator.onLine is true", () => {
+  describe("installation events", () => {
+    it("shows install button on beforeinstallprompt", () => {
+      const { pwa } = createPwa();
+      const event = { preventDefault: vi.fn() };
+
+      pwa.onBeforeInstallPrompt(event);
+
+      expect(event.preventDefault).toHaveBeenCalled();
+      expect(pwa._installPromptEvent).toBe(event);
+      expect(pwa.showInstallButton).toBe(true);
+    });
+
+    it("hides install button once installed", () => {
+      const { pwa } = createPwa();
+      pwa.onBeforeInstallPrompt({ preventDefault: vi.fn() });
+
+      pwa.onAppInstalled();
+
+      expect(pwa._installPromptEvent).toBeNull();
+      expect(pwa.showInstallButton).toBe(false);
+    });
+  });
+
+  describe("onNetworkStatusChange", () => {
+    it("follows navigator.onLine", () => {
       const { pwa, mockNavigator } = createPwa();
+
+      mockNavigator.onLine = false;
+      pwa.onNetworkStatusChange();
+      expect(pwa.showOfflineIndicator).toBe(true);
+
       mockNavigator.onLine = true;
-
-      pwa._setupNetworkStatus();
-
+      pwa.onNetworkStatusChange();
       expect(pwa.showOfflineIndicator).toBe(false);
     });
   });

@@ -6,6 +6,7 @@
 document.addEventListener("alpine:init", () => {
   // 1. Configuration
   const whiteBoardConfig = {
+    // Must match --note-width / --note-height in styles.css
     noteWidth: 180,
     noteHeight: 180,
     noteGap: 20,
@@ -13,9 +14,10 @@ document.addEventListener("alpine:init", () => {
     initialY: 24, // Align with top of stack
   };
 
+  // Relative to the page, so the app also works when hosted in a sub folder
   const pwaConfig = {
-    swPath: "/sw.js",
-    swScope: "/",
+    swPath: "sw.js",
+    swScope: "./",
   };
 
   const storageConfig = {
@@ -24,7 +26,9 @@ document.addEventListener("alpine:init", () => {
   };
 
   const domSelectors = {
+    whiteBoard: ".white-board",
     noteEditor: ".note-editor",
+    searchInput: ".popup-search input",
     stickyNote: ".sticky-note",
     fab: ".fab",
     popup: ".popup",
@@ -34,40 +38,40 @@ document.addEventListener("alpine:init", () => {
   };
 
   // 2. Instantiate Services/ViewModels with constructor parameter injection
-  const srvLocalStorage = new SrvLocalStorage(storageConfig);
+  const srvLocalStorage = new SrvLocalStorage(storageConfig, localStorage);
   // Create VmDom with injected window/document/selectors and wrap in Alpine.reactive
   const vmDom = Alpine.reactive(new VmDom(window, document, domSelectors));
   // Create VmPwa with injected dependencies and wrap in Alpine.reactive
   const vmPwa = Alpine.reactive(new VmPwa(window, navigator, pwaConfig));
 
   // 3. Define Factories
-  // Initialize counter based on existing notes to avoid duplicate IDs
-  const existingNotes = srvLocalStorage.loadNotes();
-  let noteIdCounter = 0;
-  for (const note of existingNotes) {
-    if (note.id && note.id.startsWith("note-")) {
-      const num = parseInt(note.id.replace("note-", ""), 10);
-      if (!isNaN(num) && num > noteIdCounter) {
-        noteIdCounter = num;
-      }
-    }
-  }
+  // Several tabs can create notes at the same time, so ids must not be derived
+  // from what this tab knows
+  const createNoteId = () =>
+    `note-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 
   /**
-   * Factory function for creating sticky notes
-   * @param {string} text - Note content
-   * @param {number} x - X position
-   * @param {number} y - Y position
-   * @returns {MdlStickyNote}
+   * Factory function for creating sticky notes, new ones and stored ones
+   * @param {Object} data - Note data, anything but text is optional
+   * @returns {VmStickyNote}
    */
-  const noteFactory = (text, x, y) => {
-    const id = `note-${++noteIdCounter}`;
-    return new MdlStickyNote(id, text, x, y);
-  };
+  const stickyNoteFactory = (data) =>
+    new VmStickyNote(
+      new MdlStickyNote(
+        data.id || createNoteId(),
+        data.text,
+        data.x,
+        data.y,
+        data.createdAt,
+        data.deleted,
+        data.placed,
+        data.z,
+      ),
+    );
 
   // 4. Create Singleton ViewModels with injected dependencies
   const vmWhiteBoardInstance = new VmWhiteBoard(
-    noteFactory,
+    stickyNoteFactory,
     srvLocalStorage,
     vmDom,
     whiteBoardConfig,
