@@ -4,7 +4,7 @@
  */
 
 // Increase the version whenever the list of cached files changes
-const CACHE_NAME = "foss-kulli-v4";
+const CACHE_NAME = "foss-kulli-v5";
 
 // Assets to cache immediately on install, relative to this file so the app
 // also works when hosted in a sub folder

@@ -12,7 +12,19 @@ document.addEventListener("alpine:init", () => {
     noteGap: 20,
     initialX: 240, // 24px (left) + 180px (width) + 36px (gap)
     initialY: 24, // Align with top of stack
+    defaultColor: "yellow", // Must be an id from colorPresets
   };
+
+  // Color preset catalog. Notes store the preset id, not the hex value, so
+  // the palette can evolve without rewriting stored notes.
+  const colorPresets = [
+    { id: "yellow", label: "Yellow", color: "#ffeb3b" }, // default
+    { id: "orange", label: "Orange", color: "#ffb74d" },
+    { id: "pink", label: "Pink", color: "#f48fb1" },
+    { id: "purple", label: "Purple", color: "#ce93d8" },
+    { id: "blue", label: "Blue", color: "#81d4fa" },
+    { id: "green", label: "Green", color: "#a5d6a7" },
+  ];
 
   // Relative to the page, so the app also works when hosted in a sub folder
   const pwaConfig = {
@@ -66,7 +78,11 @@ document.addEventListener("alpine:init", () => {
         data.deleted,
         data.placed,
         data.z,
+        data.color,
+        data.pinned,
       ),
+      colorPresets,
+      whiteBoardConfig.defaultColor,
     );
 
   // 4. Create Singleton ViewModels with injected dependencies
@@ -75,6 +91,7 @@ document.addEventListener("alpine:init", () => {
     srvLocalStorage,
     vmDom,
     whiteBoardConfig,
+    colorPresets,
   );
 
   // 5. Publish via Alpine.data

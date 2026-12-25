@@ -13,6 +13,8 @@ class MdlStickyNote {
    * @param {boolean} placed - True once the user arranged the board by hand,
    *   i.e. x/y must be respected instead of being laid out automatically
    * @param {number} z - Stacking order, the highest value is on top
+   * @param {string|null} color - Color preset id, null = default color
+   * @param {boolean} pinned - Pinned notes are exempt from filtering
    */
   constructor(
     id,
@@ -23,6 +25,8 @@ class MdlStickyNote {
     deleted = false,
     placed = false,
     z = 0,
+    color = null,
+    pinned = false,
   ) {
     this.id = id;
     this.text = text;
@@ -35,5 +39,7 @@ class MdlStickyNote {
     this.deleted = deleted;
     this.placed = placed;
     this.z = z;
+    this.color = color;
+    this.pinned = pinned;
   }
 }

@@ -6,7 +6,14 @@ const CONFIG = {
   noteGap: 20,
   initialX: 240,
   initialY: 24,
+  defaultColor: "yellow",
 };
+
+const PRESETS = [
+  { id: "yellow", label: "Yellow", color: "#ffeb3b" },
+  { id: "pink", label: "Pink", color: "#f48fb1" },
+  { id: "blue", label: "Blue", color: "#81d4fa" },
+];
 
 const NOWHERE = {
   isOnStickyNote: false,
@@ -55,10 +62,14 @@ function createBoard({ stored = [], width = 1024, config = CONFIG } = {}) {
         data.deleted,
         data.placed,
         data.z,
+        data.color,
+        data.pinned,
       ),
+      PRESETS,
+      CONFIG.defaultColor,
     );
 
-  const board = new VmWhiteBoard(factory, srv, vmDom, config);
+  const board = new VmWhiteBoard(factory, srv, vmDom, config, PRESETS);
   const watchers = {};
   board.$watch = (name, callback) => (watchers[name] = callback);
   board.$nextTick = (callback) => callback();
@@ -348,11 +359,11 @@ describe("VmWhiteBoard", () => {
 
     it("knows when nothing matches", () => {
       const context = createBoard({ stored });
-      expect(context.board.hasNoSearchResults).toBe(false);
+      expect(context.board.hasNoFilterResults).toBe(false);
       search(context, "match");
-      expect(context.board.hasNoSearchResults).toBe(false);
+      expect(context.board.hasNoFilterResults).toBe(false);
       search(context, "xyz");
-      expect(context.board.hasNoSearchResults).toBe(true);
+      expect(context.board.hasNoFilterResults).toBe(true);
     });
 
     it("never matches deleted notes", () => {
@@ -532,7 +543,11 @@ describe("VmWhiteBoard", () => {
       const { board } = createBoard({ stored: [data("a")] });
       board.editNoteById("a");
       expect(board.isNoteVisible(board.stickyNotes[0])).toBe(false);
-      expect(board.editorPosition).toEqual({ left: "240px", top: "24px" });
+      expect(board.editorPosition).toEqual({
+        left: "240px",
+        top: "24px",
+        "--note-bg": "#ffeb3b",
+      });
       expect(board.menuPosition).toEqual({ left: "240px", top: "214px" });
       board.confirmEditing();
       expect(board.editorPosition).toEqual({});
@@ -694,6 +709,288 @@ describe("VmWhiteBoard", () => {
     });
   });
 
+  // ─── Color presets ───────────────────────────────────────────
+
+  describe("setColor", () => {
+    it("applies a preset to the editing note, saves and keeps editing", () => {
+      const { board, srv } = createBoard({ stored: [data("a")] });
+      board.editNoteById("a");
+      board.setColor("pink");
+      expect(board.editingNote.model.color).toBe("pink");
+      expect(board.editingNote.colorId).toBe("pink");
+      expect(srv.saveNotes).toHaveBeenCalledTimes(1);
+      expect(board.editingNote).not.toBeNull();
+    });
+
+    it("ignores unknown preset ids", () => {
+      const { board, srv } = createBoard({ stored: [data("a")] });
+      board.editNoteById("a");
+      board.setColor("chartreuse");
+      expect(board.editingNote.model.color).toBeNull();
+      expect(srv.saveNotes).not.toHaveBeenCalled();
+    });
+
+    it("does nothing without an editing note", () => {
+      const { board, srv } = createBoard({ stored: [data("a")] });
+      board.setColor("pink");
+      expect(board.stickyNotes[0].model.color).toBeNull();
+      expect(srv.saveNotes).not.toHaveBeenCalled();
+    });
+
+    it("does nothing while deleting", () => {
+      const { board } = createBoard({ stored: [data("a")] });
+      board.editNoteById("a");
+      board.deleteEditingNote();
+      board.setColor("pink");
+      expect(board.stickyNotes[0].model.color).toBeNull();
+    });
+  });
+
+  describe("togglePin", () => {
+    it("pins and unpins the editing note, saves and keeps editing", () => {
+      const { board, srv } = createBoard({ stored: [data("a")] });
+      board.editNoteById("a");
+      board.togglePin();
+      expect(board.editingNote.model.pinned).toBe(true);
+      expect(board.editingNote.pinned).toBe(true);
+      expect(srv.saveNotes).toHaveBeenCalledTimes(1);
+      expect(board.editingNote).not.toBeNull();
+      board.togglePin();
+      expect(board.editingNote.model.pinned).toBe(false);
+      expect(srv.saveNotes).toHaveBeenCalledTimes(2);
+    });
+
+    it("does nothing without an editing note", () => {
+      const { board, srv } = createBoard({ stored: [data("a")] });
+      board.togglePin();
+      expect(board.stickyNotes[0].model.pinned).toBe(false);
+      expect(srv.saveNotes).not.toHaveBeenCalled();
+    });
+
+    it("does nothing while deleting", () => {
+      const { board } = createBoard({ stored: [data("a")] });
+      board.editNoteById("a");
+      board.deleteEditingNote();
+      board.togglePin();
+      expect(board.stickyNotes[0].model.pinned).toBe(false);
+    });
+  });
+
+  // ─── Color filter ────────────────────────────────────────────
+
+  describe("color filter", () => {
+    const stored = [
+      placed("old pink", 500, 300, { createdAt: "2024-01-01", color: "pink" }),
+      placed("blue", 100, 500, { createdAt: "2024-02-01", color: "blue" }),
+      placed("new pink", 700, 300, { createdAt: "2024-03-01", color: "pink" }),
+    ];
+
+    it("toggles colors immutably and ignores unknown ids", () => {
+      const { board } = createBoard({ stored });
+      const before = board.colorFilter;
+      board.toggleColorFilter("pink");
+      expect(board.colorFilter).toEqual(["pink"]);
+      expect(board.colorFilter).not.toBe(before);
+      board.toggleColorFilter("blue");
+      expect(board.colorFilter).toEqual(["pink", "blue"]);
+      board.toggleColorFilter("pink");
+      expect(board.colorFilter).toEqual(["blue"]);
+      board.toggleColorFilter("chartreuse");
+      expect(board.colorFilter).toEqual(["blue"]);
+    });
+
+    it("shows only matching colors, newest first, stored positions untouched", () => {
+      const { board, srv } = createBoard({ stored });
+      board.toggleColorFilter("pink");
+      const [oldPink, blue, newPink] = board.stickyNotes;
+      expect([newPink.left, newPink.top]).toEqual([240, 24]);
+      expect([oldPink.left, oldPink.top]).toEqual([440, 24]);
+      expect(board.isNoteVisible(blue)).toBe(false);
+      board.save();
+      expect(srv.saveNotes.mock.calls[0][0].map((m) => [m.x, m.y])).toEqual([
+        [500, 300],
+        [100, 500],
+        [700, 300],
+      ]);
+    });
+
+    it("combines with the text search (AND)", () => {
+      const { board } = createBoard({ stored });
+      board.toggleColorFilter("pink");
+      board.searchQuery = "new";
+      expect(
+        board.visibleNotes
+          .filter((n) => board.isNoteVisible(n))
+          .map((n) => n.text),
+      ).toEqual(["new pink"]);
+    });
+
+    it("exempts pinned notes from both filters", () => {
+      const { board } = createBoard({
+        stored: [
+          data("match", "apple", { color: "pink" }),
+          data("wrongColor", "apple", { color: "blue" }),
+          data("wrongText", "banana", { color: "pink" }),
+          data("pinned", "banana", { color: "blue", pinned: true }),
+        ],
+      });
+      board.searchQuery = "apple";
+      board.toggleColorFilter("pink");
+      const byId = Object.fromEntries(board.stickyNotes.map((n) => [n.id, n]));
+      expect(board.matchesFilters(byId.match)).toBe(true);
+      expect(board.matchesFilters(byId.wrongColor)).toBe(false);
+      expect(board.matchesFilters(byId.wrongText)).toBe(false);
+      expect(board.matchesFilters(byId.pinned)).toBe(true);
+      expect(board.isNoteVisible(byId.pinned)).toBe(true);
+      expect(board.isNoteVisible(byId.wrongColor)).toBe(false);
+    });
+
+    it("flows pinned notes first, then matches, each newest first", () => {
+      const { board } = createBoard({
+        width: 1280,
+        stored: [
+          placed("match old", 500, 300, { createdAt: "2024-01-01", color: "pink" }),
+          placed("pinned old", 100, 500, { createdAt: "2024-02-01", color: "blue", pinned: true }),
+          placed("match new", 700, 300, { createdAt: "2024-03-01", color: "pink" }),
+          placed("pinned new", 300, 700, { createdAt: "2024-04-01", color: "blue", pinned: true }),
+          placed("hidden", 900, 900, { createdAt: "2024-05-01", color: "blue" }),
+        ],
+      });
+      board.toggleColorFilter("pink");
+      // The array order never changes (x-for stability); the layout shows in
+      // the displayed positions
+      const at = Object.fromEntries(
+        board.visibleNotes.map((n) => [n.text, [n.left, n.top]]),
+      );
+      expect(at["pinned new"]).toEqual([240, 24]);
+      expect(at["pinned old"]).toEqual([440, 24]);
+      expect(at["match new"]).toEqual([640, 24]);
+      expect(at["match old"]).toEqual([840, 24]);
+      const hidden = board.visibleNotes.find((n) => n.text === "hidden");
+      expect(board.isNoteVisible(hidden)).toBe(false);
+    });
+
+    it("clearing the filter restores the arranged layout", () => {
+      const { board } = createBoard({ stored });
+      const before = shownAt(board);
+      board.toggleColorFilter("pink");
+      board.clearColorFilter();
+      expect(board.colorFilter).toEqual([]);
+      expect(shownAt(board)).toEqual(before);
+    });
+
+    it("closePopups clears the search but keeps the color filter", () => {
+      const { board } = createBoard({ stored });
+      board.toggleSearch();
+      board.searchQuery = "pink";
+      board.toggleColorFilter("pink");
+      board.closePopups();
+      expect(board.searchQuery).toBe("");
+      expect(board.colorFilter).toEqual(["pink"]);
+      expect(board.isFilteringByColor).toBe(true);
+    });
+
+    it("re-layouts when the colorFilter watcher fires", () => {
+      const { board, watch } = createBoard({ stored });
+      board.colorFilter = ["pink"];
+      watch("colorFilter");
+      expect(board.isNoteVisible(board.stickyNotes[1])).toBe(false);
+      expect(board.stickyNotes[2].left).toBe(240);
+    });
+
+    it("knows when nothing matches", () => {
+      const { board } = createBoard({ stored });
+      expect(board.hasNoFilterResults).toBe(false);
+      board.toggleColorFilter("yellow");
+      expect(board.hasNoFilterResults).toBe(true);
+    });
+
+    it("counts pinned notes as visible results", () => {
+      const { board } = createBoard({
+        stored: [...stored, data("pinned", "pinned", { color: "blue", pinned: true })],
+      });
+      board.toggleColorFilter("yellow");
+      expect(board.hasNoFilterResults).toBe(false);
+      expect(board.visibleNotes.some((n) => board.isNoteVisible(n))).toBe(true);
+    });
+
+    it("auto-pins notes created while a color filter is active", () => {
+      const { board } = createBoard({ stored });
+      board.toggleColorFilter("pink");
+      board.startEditing("typed");
+      expect(board.editingNote.pinned).toBe(true);
+      board.confirmEditing();
+      board.createNote("pasted");
+      expect(board.visibleNotes.find((n) => n.text === "pasted").pinned).toBe(true);
+    });
+
+    it("does not pin for a search that ends when editing starts", () => {
+      // Creation is blocked while the search popup is open, and startEditing
+      // closes it - so only the persistent color filter can auto-pin
+      const { board } = createBoard({ stored });
+      board.toggleSearch();
+      board.searchQuery = "pink";
+      board.startEditing("typed");
+      expect(board.searchQuery).toBe("");
+      expect(board.editingNote.pinned).toBe(false);
+    });
+
+    it("does not pin notes created without a filter", () => {
+      const { board } = createBoard({ stored });
+      board.startEditing("typed");
+      expect(board.editingNote.pinned).toBe(false);
+      board.confirmEditing();
+      board.createNote("pasted");
+      expect(board.visibleNotes.find((n) => n.text === "pasted").pinned).toBe(false);
+    });
+
+    it("editing an existing note does not change its pin", () => {
+      const { board } = createBoard({ stored });
+      board.toggleColorFilter("pink");
+      board.editNoteById("blue");
+      expect(board.editingNote.pinned).toBe(false);
+    });
+
+    it("isFilterEmpty only when a filter hides everything", () => {
+      const { board } = createBoard({
+        stored: [data("a", "a", { color: "pink" })],
+      });
+      expect(board.isFilterEmpty).toBe(false);
+      board.toggleColorFilter("blue");
+      expect(board.isFilterEmpty).toBe(true);
+      board.clearColorFilter();
+      expect(board.isFilterEmpty).toBe(false);
+    });
+
+    it("pinned notes prevent the filter empty state", () => {
+      const { board } = createBoard({
+        stored: [data("a", "a", { color: "pink", pinned: true })],
+      });
+      board.toggleColorFilter("blue");
+      expect(board.isFilterEmpty).toBe(false);
+    });
+
+    it("is not filter-empty while editing", () => {
+      const { board } = createBoard({
+        stored: [data("a", "a", { color: "pink" })],
+      });
+      board.toggleColorFilter("blue");
+      board.startEditing("x");
+      expect(board.isFilterEmpty).toBe(false);
+    });
+
+    it("clearFilters clears search and color filter together", () => {
+      const { board } = createBoard({ stored: [data("a")] });
+      board.toggleSearch();
+      board.searchQuery = "xyz";
+      board.toggleColorFilter("pink");
+      board.clearFilters();
+      expect(board.searchQuery).toBe("");
+      expect(board.colorFilter).toEqual([]);
+      expect(board.isFilteringActive).toBe(false);
+    });
+  });
+
   // ─── Moving ──────────────────────────────────────────────────
 
   describe("moving", () => {
@@ -732,6 +1029,7 @@ describe("VmWhiteBoard", () => {
         left: "290px",
         top: "124px",
         "--note-z": 6,
+        "--note-bg": "#ffeb3b",
       });
     });
 

@@ -28,12 +28,16 @@ class VmWhiteBoard {
    * @param {number} config.noteGap - Gap between notes
    * @param {number} config.initialX - Initial X position for notes
    * @param {number} config.initialY - Initial Y position for notes
+   * @param {Array<{id: string, label: string, color: string}>} colorPresets
+   *   Injected color preset catalog
    */
-  constructor(stickyNoteFactory, srvLocalStorage, vmDom, config) {
+  constructor(stickyNoteFactory, srvLocalStorage, vmDom, config, colorPresets) {
     this._stickyNoteFactory = stickyNoteFactory;
     this._srvLocalStorage = srvLocalStorage;
     this._vmDom = vmDom;
     this._config = config;
+    // Public for the swatch/filter x-for templates in the view
+    this.colorPresets = colorPresets;
 
     // Reactive state (direct properties for Alpine reactivity)
     // Note: Do NOT bind methods here manually. Alpine proxies the instance.
@@ -41,6 +45,9 @@ class VmWhiteBoard {
     this.isSearchOpen = false;
     this.isAboutOpen = false;
     this.searchQuery = "";
+    // Active color filter: preset ids, empty = off. Session state, survives
+    // popup close (the search FAB badge shows it), reset on reload.
+    this.colorFilter = [];
     this.isSaveFailed = false;
 
     // Currently editing note (spawned immediately on typing)
@@ -80,6 +87,7 @@ class VmWhiteBoard {
     // itself endlessly.
     this.$watch("_vmDom.viewportWidth", () => this.layoutNotes());
     this.$watch("searchQuery", () => this.layoutNotes());
+    this.$watch("colorFilter", () => this.layoutNotes());
 
     if (this._vmDom.consumeLaunchAction() === "new") {
       this.createNewNote();
@@ -100,10 +108,34 @@ class VmWhiteBoard {
     return this.searchQuery.trim().length > 0;
   }
 
-  get hasNoSearchResults() {
+  get isFilteringByColor() {
+    return this.colorFilter.length > 0;
+  }
+
+  /**
+   * Any filter active: text search and/or color filter
+   */
+  get isFilteringActive() {
+    return this.isSearching || this.isFilteringByColor;
+  }
+
+  get hasNoFilterResults() {
     return (
-      this.isSearching &&
-      !this.visibleNotes.some((note) => this.matchesSearch(note))
+      this.isFilteringActive &&
+      !this.visibleNotes.some((note) => this.matchesFilters(note))
+    );
+  }
+
+  /**
+   * The board looks empty because a filter hides everything (pinned notes
+   * count as visible). Drives the board-level empty state with its clear
+   * button, so hidden notes always have a visible reason.
+   */
+  get isFilterEmpty() {
+    return (
+      this.isFilteringActive &&
+      !this.editingNote &&
+      !this.visibleNotes.some((note) => this.matchesFilters(note))
     );
   }
 
@@ -126,12 +158,35 @@ class VmWhiteBoard {
   }
 
   /**
+   * Check if a note passes the color filter (empty filter passes everything)
+   * @param {VmStickyNote} note
+   * @returns {boolean}
+   */
+  matchesColorFilter(note) {
+    return (
+      this.colorFilter.length === 0 ||
+      this.colorFilter.includes(note.colorId)
+    );
+  }
+
+  /**
+   * Check if a note passes all active filters. Pinned notes are exempt.
+   * @param {VmStickyNote} note
+   * @returns {boolean}
+   */
+  matchesFilters(note) {
+    if (note.model.deleted) return false;
+    if (note.pinned) return true;
+    return this.matchesSearch(note) && this.matchesColorFilter(note);
+  }
+
+  /**
    * Check if a note is shown on the board (the editing note has its own card)
    * @param {VmStickyNote} note
    * @returns {boolean}
    */
   isNoteVisible(note) {
-    return this.editingNote?.id !== note.id && this.matchesSearch(note);
+    return this.editingNote?.id !== note.id && this.matchesFilters(note);
   }
 
   // View positions. These are objects on purpose: Alpine applies a style
@@ -143,6 +198,7 @@ class VmWhiteBoard {
       left: `${note.left}px`,
       top: `${note.top}px`,
       "--note-z": note.model.z,
+      "--note-bg": note.backgroundColor,
     };
   }
 
@@ -151,6 +207,7 @@ class VmWhiteBoard {
     return {
       left: `${this.editingNote.left}px`,
       top: `${this.editingNote.top}px`,
+      "--note-bg": this.editingNote.backgroundColor,
     };
   }
 
@@ -225,18 +282,23 @@ class VmWhiteBoard {
 
   /**
    * Update where notes are displayed. Never touches stored positions.
-   * - search results flow from the start of the board, newest first
+   * - filtered views flow from the start of the board: pinned notes first,
+   *   then matches, each group newest first
    * - boards arranged by hand show stored positions, as long as they fit
    * - everything else flows in order of creation
    */
   layoutNotes() {
     const notes = this.visibleNotes;
 
-    if (this.isSearching) {
+    if (this.isFilteringActive) {
       this._flowNotes(
         notes
-          .filter((note) => this.matchesSearch(note))
-          .sort((a, b) => b.model.createdAt - a.model.createdAt),
+          .filter((note) => this.matchesFilters(note))
+          .sort(
+            (a, b) =>
+              Number(b.pinned) - Number(a.pinned) ||
+              b.model.createdAt - a.model.createdAt,
+          ),
       );
     } else if (this._isArranged(notes) && this._fitsViewport(notes)) {
       for (const note of notes) {
@@ -343,6 +405,9 @@ class VmWhiteBoard {
       ...this.getNextNotePosition(),
       placed: this._isArranged(this.visibleNotes),
       z: this._getTopZ(),
+      // Notes created under an active filter are auto-pinned so they do not
+      // vanish on confirmation
+      pinned: this.isFilteringActive,
     });
     this.stickyNotes.push(note);
     this.layoutNotes();
@@ -528,6 +593,28 @@ class VmWhiteBoard {
     if (this.editingNote) {
       this.editingNote.model.text = text;
     }
+  }
+
+  /**
+   * Apply a color preset to the note being edited. Saves right away and
+   * keeps editing open (the swatches prevent mousedown like the other FABs).
+   * @param {string} presetId
+   */
+  setColor(presetId) {
+    if (!this.editingNote || this.isDeleting) return;
+    if (!this.colorPresets.some((preset) => preset.id === presetId)) return;
+    this.editingNote.model.color = presetId;
+    this.save();
+  }
+
+  /**
+   * Pin/unpin the note being edited. Pinned notes are exempt from filtering.
+   * Saves right away and keeps editing open.
+   */
+  togglePin() {
+    if (!this.editingNote || this.isDeleting) return;
+    this.editingNote.model.pinned = !this.editingNote.model.pinned;
+    this.save();
   }
 
   /**
@@ -765,8 +852,9 @@ class VmWhiteBoard {
   }
 
   /**
-   * Close all popups. The search ends with its popup, otherwise notes would
-   * stay hidden without any visible reason.
+   * Close all popups. The text search ends with its popup, otherwise notes
+   * would stay hidden without any visible reason. The color filter persists
+   * (session state) - the search FAB badge keeps it visible.
    */
   closePopups() {
     this.isSearchOpen = false;
@@ -780,6 +868,35 @@ class VmWhiteBoard {
   clearSearch() {
     this.searchQuery = "";
     this.layoutNotes();
+  }
+
+  /**
+   * Toggle a color in the filter. The array is replaced immutably so Alpine
+   * watchers fire; empty selection means no color filter.
+   * @param {string} presetId
+   */
+  toggleColorFilter(presetId) {
+    if (!this.colorPresets.some((preset) => preset.id === presetId)) return;
+    this.colorFilter = this.colorFilter.includes(presetId)
+      ? this.colorFilter.filter((id) => id !== presetId)
+      : [...this.colorFilter, presetId];
+    this.layoutNotes();
+  }
+
+  /**
+   * Clear the color filter
+   */
+  clearColorFilter() {
+    this.colorFilter = [];
+    this.layoutNotes();
+  }
+
+  /**
+   * Clear text search and color filter together (board empty state button)
+   */
+  clearFilters() {
+    this.clearSearch();
+    this.clearColorFilter();
   }
 
   /**
