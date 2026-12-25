@@ -60,12 +60,37 @@ describe("MdlStickyNote", () => {
       expect(note.placed).toBe(false);
       expect(note.z).toBe(0);
     });
+
+    it("has no color and is not pinned by default", () => {
+      const note = new MdlStickyNote("note-1", "Hi", 0, 0);
+      expect(note.color).toBeNull();
+      expect(note.pinned).toBe(false);
+    });
+
+    it("retains an explicit color preset id and pinned flag", () => {
+      const note = new MdlStickyNote(
+        "note-1", "Hi", 0, 0, undefined, false, false, 0, "pink", true,
+      );
+      expect(note.color).toBe("pink");
+      expect(note.pinned).toBe(true);
+    });
   });
 });
 
 describe("VmStickyNote", () => {
-  const createNote = (text = "Hello", createdAt) =>
-    new VmStickyNote(new MdlStickyNote("note-1", text, 100, 200, createdAt));
+  const PRESETS = [
+    { id: "yellow", label: "Yellow", color: "#ffeb3b" },
+    { id: "pink", label: "Pink", color: "#f48fb1" },
+  ];
+  const createNote = (text = "Hello", createdAt, extra = {}) =>
+    new VmStickyNote(
+      new MdlStickyNote(
+        "note-1", text, 100, 200, createdAt,
+        false, false, 0, extra.color, extra.pinned,
+      ),
+      PRESETS,
+      "yellow",
+    );
 
   it("starts at the stored position", () => {
     const note = createNote();
@@ -105,5 +130,30 @@ describe("VmStickyNote", () => {
     const formatted = createNote("Hi", "2025-06-15T14:30:00Z").formattedDate;
     expect(formatted).toContain("2025");
     expect(formatted).toMatch(/\d{2}:\d{2}/);
+  });
+
+  describe("color and pin", () => {
+    it("falls back to the default color when none is stored", () => {
+      const note = createNote();
+      expect(note.colorId).toBe("yellow");
+      expect(note.backgroundColor).toBe("#ffeb3b");
+    });
+
+    it("falls back to the default color for an unknown preset id", () => {
+      const note = createNote("Hello", undefined, { color: "chartreuse" });
+      expect(note.colorId).toBe("yellow");
+      expect(note.backgroundColor).toBe("#ffeb3b");
+    });
+
+    it("resolves a known preset id to its hex color", () => {
+      const note = createNote("Hello", undefined, { color: "pink" });
+      expect(note.colorId).toBe("pink");
+      expect(note.backgroundColor).toBe("#f48fb1");
+    });
+
+    it("exposes the pinned flag from the model", () => {
+      expect(createNote().pinned).toBe(false);
+      expect(createNote("Hello", undefined, { pinned: true }).pinned).toBe(true);
+    });
   });
 });

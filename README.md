@@ -13,6 +13,9 @@ Foss Kulli is a minimalist sticky notes application that runs entirely in your b
 
 - **Instant Note Creation** - Start typing anywhere to create a note immediately
 - **Clipboard Support** - Paste text directly to create notes
+- **Color Presets** - Recolor notes from a six-color palette via the note menu
+- **Color Filter** - Filter the board by one or more colors, combinable with search
+- **Pinned Notes** - Pin notes to keep them visible under any filter; notes created while filtering are pinned automatically
 - **Search** - Quickly find notes with real-time search filtering
 - **Offline Support** - Works without an internet connection (PWA)
 - **Installable** - Add to home screen on mobile or desktop

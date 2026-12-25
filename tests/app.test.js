@@ -65,5 +65,27 @@ describe("app.js - IoC container", () => {
       const stored = JSON.parse(JSON.stringify(model));
       expect(create(stored).model).toEqual(model);
     });
+
+    it("creates notes without a color and unpinned by default", () => {
+      const note = create({ text: "Hi" });
+      expect(note.model.color).toBeNull();
+      expect(note.model.pinned).toBe(false);
+      expect(note.colorId).toBe("yellow");
+      expect(note.backgroundColor).toBe("#ffeb3b");
+    });
+
+    it("restores color and pinned flag from storage", () => {
+      const note = create({ text: "Hi", color: "pink", pinned: true });
+      expect(note.model.color).toBe("pink");
+      expect(note.model.pinned).toBe(true);
+      expect(note.colorId).toBe("pink");
+      expect(note.backgroundColor).toBe("#f48fb1");
+    });
+
+    it("renders unknown stored colors as the default", () => {
+      const note = create({ text: "Hi", color: "chartreuse" });
+      expect(note.colorId).toBe("yellow");
+      expect(note.backgroundColor).toBe("#ffeb3b");
+    });
   });
 });

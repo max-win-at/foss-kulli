@@ -122,6 +122,19 @@
         Start Typing, Paste From Clipboard or Press +
       </div>
 
+      <!-- Filter Empty State (Bottom Center): a filter hides every note -->
+      <div
+        class="filter-empty-state"
+        x-cloak
+        x-show="isFilterEmpty"
+        x-transition.opacity
+      >
+        <span>No notes match the filter</span>
+        <button class="filter-empty-clear" @click.stop="clearFilters()">
+          Clear filters
+        </button>
+      </div>
+
       <!-- Sticky Notes Container -->
       <div class="sticky-notes">
         <template x-for="note in stickyNotes" :key="note.id">
@@ -132,7 +145,16 @@
             x-show="isNoteVisible(note)"
             @click.stop="editNoteById(note.id)"
           >
-            <div class="note-date-header" x-text="note.formattedDate"></div>
+            <div class="note-date-header">
+              <span
+                class="material-icons pin-indicator"
+                x-show="note.pinned"
+                role="img"
+                aria-label="Pinned note"
+                >keep</span
+              >
+              <span x-text="note.formattedDate"></span>
+            </div>
             <div class="note-content" x-text="note.text"></div>
           </div>
         </template>
@@ -169,47 +191,87 @@
         x-transition:enter-end="opacity-100 scale-100"
         :style="menuPosition"
       >
-        <!-- Delete Button -->
-        <button
-          class="fab action-fab btn-delete"
-          :class="{ 'invisible': isDragging }"
-          @mousedown.prevent
-          @click.stop="deleteEditingNote()"
-          @mouseenter="onDeleteEnter()"
-          @mouseleave="onDeleteLeave()"
-          aria-label="Delete note"
-        >
-          <span
-            class="material-icons"
-            x-text="deleteIcon"
-            :style="{ opacity: iconOpacity }"
-            >delete</span
+        <div class="note-menu-actions">
+          <!-- Delete Button -->
+          <button
+            class="fab action-fab btn-delete"
+            :class="{ 'invisible': isDragging }"
+            @mousedown.prevent
+            @click.stop="deleteEditingNote()"
+            @mouseenter="onDeleteEnter()"
+            @mouseleave="onDeleteLeave()"
+            aria-label="Delete note"
           >
-        </button>
+            <span
+              class="material-icons"
+              x-text="deleteIcon"
+              :style="{ opacity: iconOpacity }"
+              >delete</span
+            >
+          </button>
 
-        <!-- Drag Button -->
-        <button
-          class="fab action-fab btn-drag"
-          @mousedown.prevent
-          @pointerdown="onDragStart($event)"
-          aria-label="Move note"
-        >
-          <span
-            class="material-icons"
-            x-text="dragIcon"
-            :style="{ opacity: iconOpacity }"
-            >pan_tool</span
+          <!-- Pin Button -->
+          <button
+            class="fab action-fab btn-pin"
+            :class="{ 'invisible': isDragging }"
+            @mousedown.prevent
+            @click.stop="togglePin()"
+            :aria-label="editingNote?.pinned ? 'Unpin note' : 'Pin note'"
+            :aria-pressed="!!editingNote?.pinned"
           >
-        </button>
+            <span
+              class="material-icons"
+              x-text="editingNote?.pinned ? 'keep' : 'keep_off'"
+              >keep_off</span
+            >
+          </button>
+
+          <!-- Drag Button -->
+          <button
+            class="fab action-fab btn-drag"
+            @mousedown.prevent
+            @pointerdown="onDragStart($event)"
+            aria-label="Move note"
+          >
+            <span
+              class="material-icons"
+              x-text="dragIcon"
+              :style="{ opacity: iconOpacity }"
+              >pan_tool</span
+            >
+          </button>
+        </div>
+
+        <!-- Color Preset Swatches -->
+        <div class="note-color-swatches" :class="{ invisible: isDragging }">
+          <template x-for="preset in colorPresets" :key="preset.id">
+            <button
+              class="color-swatch"
+              :style="{ background: preset.color }"
+              :class="{ active: editingNote?.colorId === preset.id }"
+              :aria-label="'Set note color to ' + preset.label"
+              :aria-pressed="editingNote?.colorId === preset.id"
+              @mousedown.prevent
+              @click.stop="setColor(preset.id)"
+            ></button>
+          </template>
+        </div>
       </div>
 
       <!-- Search FAB Button -->
       <button
         class="fab fab-search"
         @click.stop="toggleSearch()"
-        aria-label="Search notes"
+        :aria-label="isFilteringByColor ? 'Search notes (color filter active)' : 'Search notes'"
       >
         <span class="material-icons">search</span>
+        <span
+          class="fab-badge"
+          x-cloak
+          x-show="isFilteringByColor"
+          x-text="colorFilter.length"
+          aria-hidden="true"
+        ></span>
       </button>
 
       <!-- About FAB Button -->
@@ -255,7 +317,28 @@
             <span class="material-icons">close</span>
           </button>
         </div>
-        <div class="search-empty" x-show="hasNoSearchResults">
+        <!-- Color Filter Chips -->
+        <div class="color-filter" role="group" aria-label="Filter by color">
+          <template x-for="preset in colorPresets" :key="preset.id">
+            <button
+              class="color-filter-chip"
+              :style="{ background: preset.color }"
+              :class="{ active: colorFilter.includes(preset.id) }"
+              :aria-pressed="colorFilter.includes(preset.id)"
+              :aria-label="'Filter ' + preset.label"
+              @click="toggleColorFilter(preset.id)"
+            ></button>
+          </template>
+          <button
+            class="search-clear-btn color-filter-clear"
+            x-show="isFilteringByColor"
+            @click="clearColorFilter()"
+            aria-label="Clear color filter"
+          >
+            <span class="material-icons">close</span>
+          </button>
+        </div>
+        <div class="search-empty" x-show="hasNoFilterResults">
           No matching notes
         </div>
       </div>
